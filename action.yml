@@ -1,0 +1,170 @@
+name: "API Sentinel"
+description: >
+  Authorization (BOLA) regression testing for an API you are authorized to test.
+  Confirmed findings are leads for human validation, not proof of a vulnerability.
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  url:
+    description: "URL template containing {id}, e.g. https://staging.example.com/orders/{id}"
+    required: true
+  identities:
+    description: "Path to the identities JSON file, relative to the repository root. Keep it out of git."
+    required: true
+  collection-url:
+    description: "Collection URL for the stateful flow, e.g. https://staging.example.com/orders"
+    required: false
+    default: ""
+  stateful:
+    description: "Also run the create-then-cross-access flow, and the POST actions of the actions input if one is given. It writes to the target: use disposable environments only."
+    required: false
+    default: "false"
+  allow-destructive:
+    description: "Opt-in required together with stateful: allows create, PATCH, PUT and DELETE on the target, and the POST actions of the actions input."
+    required: false
+    default: "false"
+  actions:
+    description: "Path to a JSON file of POST sub-actions, relative to the repository root. Needs stateful and allow-destructive: each action is sent to the target inside the stateful flow. Without stateful the run is refused with exit 2. See the README, section POST sub-actions."
+    required: false
+    default: ""
+  allow-host:
+    description: "Host names the scan may contact, comma-separated, e.g. staging.example.com. Any other host is refused before a request is sent. Recommended."
+    required: false
+    default: ""
+  max-response-bytes:
+    description: "Maximum wire bytes and decompressed body bytes per response. Hard maximum 16777216."
+    required: false
+    default: "2097152"
+  max-requests:
+    description: "Hard cap for outbound HTTP requests in one run, including redirects and cleanup."
+    required: false
+    default: "500"
+  max-matrix-checks:
+    description: "Maximum distinct owner/resource/accessor checks before the matrix starts."
+    required: false
+    default: "10000"
+  performance-output:
+    description: "Path for privacy-preserving runtime/workload metrics JSON."
+    required: false
+    default: "api-sentinel-performance.json"
+  rate-limit:
+    description: "Global maximum outbound request rate in requests per second (0.1-20)."
+    required: false
+    default: "5"
+  total-timeout:
+    description: "Maximum wall-clock scan duration in seconds."
+    required: false
+    default: "900"
+  cleanup-reserve:
+    description: "In stateful mode, request slots reserved for cleanup and post-delete verification."
+    required: false
+    default: "20"
+  fail-on:
+    description: "Fail when a confirmed finding is at or above this severity: none | high | critical"
+    required: false
+    default: "high"
+  fail-on-undetermined:
+    description: "Also fail when results are undetermined and need human review (exit code 6)."
+    required: false
+    default: "false"
+  sarif-output:
+    description: "Path for the SARIF report (confirmed findings only), uploaded to the Security tab"
+    required: false
+    default: "api-sentinel.sarif"
+  json-output:
+    description: "Path for the JSON report"
+    required: false
+    default: "api-sentinel-report.json"
+  markdown-output:
+    description: "Path for the copy-ready Markdown report"
+    required: false
+    default: "api-sentinel-report.md"
+
+outputs:
+  exit-code:
+    description: "Exit code of the scan. See the README for what each code means."
+    value: ${{ steps.scan.outputs.exit-code }}
+  sarif:
+    description: "Path to the SARIF report written by this run"
+    value: ${{ steps.scan.outputs.sarif }}
+  performance:
+    description: "Configured path for privacy-preserving performance metrics JSON (written when scan finalization is reached)"
+    value: ${{ steps.scan.outputs.performance }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: scan
+      shell: bash
+      # Inputs reach the script only through environment variables, never by pasting them into the script text.
+      env:
+        API_SENTINEL_HOME: ${{ github.action_path }}
+        IN_URL: ${{ inputs.url }}
+        IN_IDENTITIES: ${{ inputs.identities }}
+        IN_COLLECTION_URL: ${{ inputs.collection-url }}
+        IN_STATEFUL: ${{ inputs.stateful }}
+        IN_ALLOW_DESTRUCTIVE: ${{ inputs.allow-destructive }}
+        IN_MAX_RESPONSE_BYTES: ${{ inputs.max-response-bytes }}
+        IN_MAX_REQUESTS: ${{ inputs.max-requests }}
+        IN_MAX_MATRIX_CHECKS: ${{ inputs.max-matrix-checks }}
+        IN_PERFORMANCE: ${{ inputs.performance-output }}
+        IN_RATE_LIMIT: ${{ inputs.rate-limit }}
+        IN_TOTAL_TIMEOUT: ${{ inputs.total-timeout }}
+        IN_CLEANUP_RESERVE: ${{ inputs.cleanup-reserve }}
+        IN_FAIL_ON: ${{ inputs.fail-on }}
+        IN_FAIL_ON_UNDETERMINED: ${{ inputs.fail-on-undetermined }}
+        IN_SARIF: ${{ inputs.sarif-output }}
+        IN_JSON: ${{ inputs.json-output }}
+        IN_MARKDOWN: ${{ inputs.markdown-output }}
+        IN_ALLOW_HOST: ${{ inputs.allow-host }}
+        IN_ACTIONS: ${{ inputs.actions }}
+      run: |
+        set -u
+        cmd=(python3 "$API_SENTINEL_HOME/api_sentinel.py" --yes-i-am-authorized
+             --url "$IN_URL" --identities "$IN_IDENTITIES"
+             --fail-on "$IN_FAIL_ON" --output "$IN_JSON" --sarif-output "$IN_SARIF"
+             --markdown-output "$IN_MARKDOWN"
+             --max-response-bytes "$IN_MAX_RESPONSE_BYTES"
+             --max-requests "$IN_MAX_REQUESTS" --max-matrix-checks "$IN_MAX_MATRIX_CHECKS"
+             --performance-output "$IN_PERFORMANCE" --rate-limit "$IN_RATE_LIMIT"
+             --total-timeout "$IN_TOTAL_TIMEOUT")
+        if [ "$IN_STATEFUL" = "true" ]; then
+          cmd+=(--stateful --collection-url "$IN_COLLECTION_URL" --cleanup-reserve "$IN_CLEANUP_RESERVE")
+        fi
+        if [ -n "$IN_ACTIONS" ]; then
+          cmd+=(--actions "$IN_ACTIONS")
+        fi
+        if [ "$IN_ALLOW_DESTRUCTIVE" = "true" ]; then
+          cmd+=(--allow-destructive)
+        fi
+        if [ -n "$IN_ALLOW_HOST" ]; then
+          IFS=',' read -r -a allowed_hosts <<< "$IN_ALLOW_HOST"
+          for host in "${allowed_hosts[@]}"; do
+            cmd+=(--allow-host "$host")
+          done
+        fi
+        set +e
+        "${cmd[@]}"
+        code=$?
+        set -e
+        if [ "$code" -eq 6 ] && [ "$IN_FAIL_ON_UNDETERMINED" != "true" ]; then
+          echo "::warning title=API Sentinel::Results need human review (exit code 6). The job is not failed by default."
+          code=0
+        fi
+        if [ ! -f "$IN_SARIF" ]; then
+          # Keep the upload step working when the scan stopped before writing a report.
+          printf '%s\n' '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"api-sentinel","rules":[]}},"results":[]}]}' > "$IN_SARIF"
+        fi
+        escape_github_output() {
+          local value="$1"
+          value="${value//'%'/'%25'}"
+          value="${value//$'\r'/'%0D'}"
+          value="${value//$'\n'/'%0A'}"
+          printf '%s' "$value"
+        }
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        echo "sarif=$(escape_github_output "$IN_SARIF")" >> "$GITHUB_OUTPUT"
+        echo "performance=$(escape_github_output "$IN_PERFORMANCE")" >> "$GITHUB_OUTPUT"
+        exit "$code"

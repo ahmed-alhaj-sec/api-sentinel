@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "fail_on": "high",
+  "fail_on_undetermined": true,
+  "fail_on_incomplete": true,
+  "fail_on_residue": true,
+  "minimum_access_pair_coverage": 90
+}

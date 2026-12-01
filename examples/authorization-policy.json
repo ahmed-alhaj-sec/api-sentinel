@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "resource": {
+    "owner_field": "user_id",
+    "public_field": "visibility",
+    "public_values": ["public"],
+    "shared_with_field": "shared_with",
+    "read_any_roles": ["admin", "support"]
+  }
+}

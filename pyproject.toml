@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "api-sentinel"
+version = "0.31.1"
+description = "Authorized API security research toolkit with extensible plugins and a local report dashboard"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+dependencies = ["packaging>=23"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+api-sentinel = "api_sentinel:cli"
+
+[tool.setuptools]
+py-modules = ["api_sentinel", "graphql_intelligence", "api_schema_intelligence", "authentication_intelligence", "authorization_intelligence", "plugin_architecture", "dashboard", "ci_cd_integration", "performance_scalability"]
