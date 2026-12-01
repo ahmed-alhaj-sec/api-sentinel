@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -213,7 +214,9 @@ def test_linux_sandbox_command_uses_private_mounts_and_hardened_namespaces(tmp_p
     manager = PluginManager()
     api_root = tmp_path / "api"
     api_root.mkdir()
-    command = manager._linux_command("/usr/bin/bwrap", "sample-plugin", object(), api_root)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    command = manager._linux_command("/usr/bin/bwrap", "sample-plugin", object(), api_root, work_dir)
     assert command[0] == "/usr/bin/bwrap"
     for option in ("--unshare-all", "--unshare-user", "--disable-userns",
                    "--cap-drop", "ALL", "--as-pid-1", "--die-with-parent", "--new-session"):
@@ -223,11 +226,13 @@ def test_linux_sandbox_command_uses_private_mounts_and_hardened_namespaces(tmp_p
     assert "--tmpfs" in command and "/tmp" in command
     assert "--size" in command
     assert "--clearenv" in command
-    assert "--preserve-fds" in command and command[command.index("--preserve-fds") + 1] == "1"
+    assert "--preserve-fds" not in command
+    assert any(command[index:index + 3] == ["--bind", str(work_dir / "plugin-output.json"), "/work/plugin-output.json"]
+               for index in range(len(command) - 2))
     assert str(Path(sys.executable).resolve()) in command
     assert "/opt/api-sentinel" in command
     assert "sample-plugin" in command
-    assert command[-4] == "3"
+    assert command[-4] == "/work/plugin-output.json"
     assert command[-2:] == ["", ""]
     assert "--seccomp" not in command
     assert "-S" in command
@@ -320,13 +325,14 @@ def test_linux_worker_blocks_network_and_process_creation_but_allows_threads(tmp
     (dist / "entry_points.txt").write_text(
         "[api_sentinel.plugins]\nsandbox-probe = probe:Probe\n", encoding="utf-8")
 
-    output = tempfile.TemporaryFile(mode="w+b")
+    result_path = tmp_path / "plugin-output.json"
+    result_path.touch()
     worker_code = f"exec({_PLUGIN_WORKER!r})"
     process = subprocess.Popen(
-        [sys.executable, "-I", "-c", worker_code, "sandbox-probe", str(root), str(output.fileno()),
+        [sys.executable, "-I", "-c", worker_code, "sandbox-probe", str(root), str(result_path),
          str(root), "probe", "Probe"],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        pass_fds=(output.fileno(),), close_fds=True,
+        close_fds=True,
     )
     try:
         _stdout, stderr = process.communicate(b"{}", timeout=8)
@@ -334,9 +340,7 @@ def test_linux_worker_blocks_network_and_process_creation_but_allows_threads(tmp
         if process.poll() is None:
             process.kill()
             process.wait(timeout=2)
-    output.seek(0)
-    raw = output.read(1024 * 1024 + 1)
-    output.close()
+    raw = result_path.read_bytes()[: 1024 * 1024 + 1]
     assert process.returncode == 0, stderr.decode("utf-8", errors="replace")
     response = json.loads(raw.decode("utf-8"))
     assert response["result"] == {
@@ -379,6 +383,10 @@ def test_timeout_termination_kills_sandbox_process_group():
 class _SandboxTestDistribution:
     def __init__(self, root: Path):
         self.root = root
+        self.metadata = {"Name": "sandbox-probe"}
+        self.version = "1.0"
+        self.files = [Path("probe.py")]
+        self.requires = []
 
     def locate_file(self, path):
         return self.root / str(path)
@@ -410,6 +418,8 @@ class Probe:
         "api_version": "1.0", "description": "live sandbox fixture"
     })()
     def analyze(self, payload):
+        if payload.get("mode") == "crash":
+            raise RuntimeError("fixture crash")
         if payload.get("mode") == "hang":
             time.sleep(30)
         result = {}
@@ -458,9 +468,24 @@ def _run_live_sandbox_probe(monkeypatch, root: Path, sentinel: Path, payload=Non
         "sandbox-probe", payload or {"host_secret_path": str(sentinel)}, allow_external=True)
 
 
+def _bubblewrap_namespaces_allowed(bwrap: str) -> bool:
+    """Return True when this host lets bubblewrap create the user namespace the sandbox relies on."""
+    try:
+        probe = subprocess.run(
+            [bwrap, "--unshare-user", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+             "--", "/bin/true"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
 @pytest.mark.skipif(sys.platform != "linux" or not shutil.which("bwrap"),
                     reason="live Bubblewrap integration requires Linux and bubblewrap")
 def test_live_bubblewrap_blocks_host_files_network_and_processes(monkeypatch):
+    if not _bubblewrap_namespaces_allowed(shutil.which("bwrap")):
+        pytest.skip("host kernel/container policy does not permit Bubblewrap user namespaces")
     # Keep the fixture outside /tmp because the sandbox replaces /tmp with a fresh tmpfs.
     base = Path(__file__).resolve().parents[1] / ".live-plugin-sandbox-test"
     base.mkdir(exist_ok=True)
@@ -469,9 +494,8 @@ def test_live_bubblewrap_blocks_host_files_network_and_processes(monkeypatch):
         try:
             result = _run_live_sandbox_probe(monkeypatch, root, sentinel)["result"]
         except PluginError as exc:
-            # Namespace creation may be restricted or rejected by host/container policy.
-            msg = str(exc)
-            if "could not safely run" in msg or "failed inside the bubblewrap sandbox (exit 1)" in msg:
+            # Namespace creation may be disabled by the host/container policy.
+            if "could not safely run" in str(exc):
                 pytest.skip(f"host kernel/container policy does not permit Bubblewrap: {exc}")
             raise
         assert result == {
@@ -562,7 +586,12 @@ def test_plugin_distribution_staging_copies_only_plugin_and_declared_dependencie
     ], ["helper-lib>=1.0"])
     class Entry:
         dist = plugin
-    monkeypatch.setattr("importlib.metadata.distributions", lambda: [plugin, dependency])
+    unrelated_a = FakeDistribution(plugin_root, "unrelated-extra", "1.0", [])
+    unrelated_b = FakeDistribution(plugin_root, "unrelated_extra", "2.0", [])
+    monkeypatch.setattr(
+        "importlib.metadata.distributions",
+        lambda: [plugin, dependency, unrelated_a, unrelated_b],
+    )
 
     destination = tmp_path / "staged-plugin"
     staged = PluginManager._stage_plugin_distribution(Entry(), destination)
@@ -570,6 +599,39 @@ def test_plugin_distribution_staging_copies_only_plugin_and_declared_dependencie
     assert (staged / "helper_lib.py").is_file()
     assert (staged / "sample_plugin-1.0.dist-info" / "METADATA").is_file()
     assert not (staged / "unrelated_secret_package.py").exists()
+
+def test_plugin_distribution_staging_rejects_duplicate_required_dependency(tmp_path, monkeypatch):
+    class FakeDistribution:
+        def __init__(self, root, name, files, requires=()):
+            self.root = Path(root)
+            self.metadata = {"Name": name}
+            self.version = "2.0"
+            self.files = [Path(item) for item in files]
+            self.requires = list(requires)
+
+        def locate_file(self, item):
+            return self.root / str(item)
+
+    root = tmp_path / "site-packages"
+    root.mkdir()
+    (root / "plugin.py").write_text("VALUE = 1\\n", encoding="utf-8")
+    (root / "helper.py").write_text("VALUE = 2\\n", encoding="utf-8")
+
+    plugin = FakeDistribution(root, "sample-plugin", ["plugin.py"], ["helper-lib>=1.0"])
+    dependency = FakeDistribution(root, "helper-lib", ["helper.py"])
+    duplicate = FakeDistribution(root, "helper_lib", [])
+
+    class Entry:
+        dist = plugin
+
+    monkeypatch.setattr(
+        "importlib.metadata.distributions",
+        lambda: [plugin, dependency, duplicate],
+    )
+
+    with pytest.raises(PluginError, match="ambiguous installed distribution metadata"):
+        PluginManager._stage_plugin_distribution(Entry(), tmp_path / "stage")
+
 
 def test_plugin_distribution_staging_rejects_unsafe_paths(tmp_path, monkeypatch):
     class FakeDistribution:
@@ -633,8 +695,10 @@ def test_bubblewrap_mounts_the_explicit_plugin_distribution_read_only(tmp_path):
     plugin_root.mkdir()
     api_root = tmp_path / "api"
     api_root.mkdir()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
     command = manager._linux_command(
-        "/usr/bin/bwrap", "sample-plugin", _SandboxTestEntryPoint(plugin_root), api_root)
+        "/usr/bin/bwrap", "sample-plugin", _SandboxTestEntryPoint(plugin_root), api_root, work_dir)
     assert str(plugin_root.resolve()) in command
     assert manager._plugin_root(_SandboxTestEntryPoint(plugin_root)) == str(plugin_root.resolve())
     bind_index = command.index("--ro-bind")
@@ -643,11 +707,48 @@ def test_bubblewrap_mounts_the_explicit_plugin_distribution_read_only(tmp_path):
                for index in range(len(command) - 2))
 
 
-def test_prepare_sandbox_child_pins_result_descriptor_at_fd_three(monkeypatch):
-    import os
-    calls = []
-    monkeypatch.setattr(os, "dup2", lambda source, target, inheritable=False: calls.append((source, target, inheritable)))
-    monkeypatch.setattr(os, "close", lambda fd: calls.append(("close", fd)))
-    monkeypatch.setattr(PluginManager, "_apply_resource_limits", staticmethod(lambda: calls.append(("limits",))))
-    PluginManager._prepare_sandbox_child(19)
-    assert calls == [(19, 3, True), ("close", 19), ("limits",)]
+def test_macos_worker_imports_the_staged_plugin_root_not_the_installed_one(tmp_path):
+    manager = PluginManager()
+    installed = tmp_path / "installed-dist"
+    staged = tmp_path / "staged-dist"
+    work_dir = tmp_path / "work"
+    api_root = tmp_path / "api"
+    for directory in (installed, staged, work_dir, api_root):
+        directory.mkdir()
+    command = manager._macos_command("/usr/bin/sandbox-exec", "sample-plugin",
+                                     _SandboxTestEntryPoint(installed), work_dir, api_root, staged)
+    worker_index = command.index(_PLUGIN_WORKER)
+    # Seatbelt grants reads only to the staged copy, so that is the root the worker must import from.
+    assert command[worker_index + 4] == str(staged.resolve())
+    assert command[worker_index + 3] == str((work_dir / "plugin-output.json").resolve())
+    assert f'(allow file-read* (subpath "{staged.resolve()}"))' in command[2]
+
+
+def test_linux_result_file_is_bound_into_the_sandbox_instead_of_inherited(tmp_path):
+    manager = PluginManager()
+    api_root = tmp_path / "api"
+    work_dir = tmp_path / "work"
+    api_root.mkdir()
+    work_dir.mkdir()
+    command = manager._linux_command("/usr/bin/bwrap", "sample-plugin", object(), api_root, work_dir)
+    # bubblewrap closes inherited descriptors above 2 and has no option that keeps one open.
+    assert "--preserve-fds" not in command
+    assert any(command[index:index + 3] == ["--bind", str(work_dir / "plugin-output.json"), "/work/plugin-output.json"]
+               for index in range(len(command) - 2))
+    assert command[command.index(_PLUGIN_WORKER) + 3] == "/work/plugin-output.json"
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="reads the option list of the installed bubblewrap")
+def test_linux_command_uses_only_options_the_installed_bubblewrap_accepts(tmp_path):
+    bwrap = shutil.which("bwrap")
+    listing = subprocess.run([bwrap, "--help"], stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, timeout=20)
+    assert listing.returncode == 0, listing.stderr
+    known = set(re.findall(r"--[a-z][a-z0-9-]*", listing.stdout + listing.stderr))
+    api_root = tmp_path / "api"
+    work_dir = tmp_path / "work"
+    api_root.mkdir()
+    work_dir.mkdir()
+    command = PluginManager()._linux_command(bwrap, "sample-plugin", object(), api_root, work_dir)
+    used = {argument for argument in command if argument.startswith("--")}
+    assert sorted(used - known) == []

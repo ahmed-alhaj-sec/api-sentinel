@@ -3,7 +3,12 @@ name: Cross-platform compatibility
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
+      # Git branch names cannot contain spaces. Keep the spelling your branch actually has.
+      - fix-0.31.1-plugin-sandbox
+      - fix/0.31.1-plugin-sandbox
   pull_request:
 
 permissions:
@@ -13,17 +18,32 @@ jobs:
   test:
     name: Python ${{ matrix.python }} · ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ['3.9', '3.10', '3.11', '3.12', '3.13']
+        exclude:
+          # Python 3.9 is not provided on Ubuntu 24.04, which is what ubuntu-latest points to.
+          - os: ubuntu-latest
+            python: '3.9'
+        include:
+          # Keep Python 3.9 covered on Linux with the older Ubuntu image that still provides it.
+          - os: ubuntu-22.04
+            python: '3.9'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
           cache: pip
+      # The live Bubblewrap test only runs when bwrap is installed, so install it on Linux runners.
+      - name: Install bubblewrap (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip

@@ -31,6 +31,7 @@ PLUGIN_CPU_SECONDS = 5
 PLUGIN_MEMORY_BYTES = 768 * 1024 * 1024
 PLUGIN_FILE_BYTES = 2 * 1024 * 1024
 PLUGIN_TMPFS_BYTES = 64 * 1024 * 1024
+PLUGIN_OUTPUT_NAME = "plugin-output.json"
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 
 
@@ -115,7 +116,7 @@ from collections.abc import Mapping
 
 name = sys.argv[1]
 api_root = sys.argv[2]
-out_fd = int(sys.argv[3])
+out_path = sys.argv[3]
 plugin_root = sys.argv[4] if len(sys.argv) > 4 else ""
 module_name = sys.argv[5] if len(sys.argv) > 5 else ""
 attribute_path = sys.argv[6] if len(sys.argv) > 6 else ""
@@ -285,12 +286,17 @@ try:
                          allow_nan=False, separators=(",", ":")).encode("utf-8")
     if len(encoded) > MAX_OUT:
         fail("plugin output exceeds limit")
-    view = memoryview(encoded)
-    while view:
-        written = os.write(out_fd, view)
-        if written <= 0:
-            fail("could not write plugin result")
-        view = view[written:]
+    # The parent creates this file before the run; it is the only result location either sandbox allows.
+    out_fd = os.open(out_path, os.O_WRONLY | os.O_TRUNC)
+    try:
+        view = memoryview(encoded)
+        while view:
+            written = os.write(out_fd, view)
+            if written <= 0:
+                fail("could not write plugin result")
+            view = view[written:]
+    finally:
+        os.close(out_fd)
 except BaseException as exc:
     if isinstance(exc, SystemExit):
         raise
@@ -462,14 +468,12 @@ class PluginManager:
         def normalized(value: str) -> str:
             return re.sub(r"[-_.]+", "-", value).lower()
 
-        available: dict[str, Any] = {}
+        available: dict[str, list[Any]] = {}
         for dist in metadata.distributions():
             dist_name = dist.metadata.get("Name")
             if isinstance(dist_name, str) and dist_name:
                 key = normalized(dist_name)
-                if key in available:
-                    raise PluginError("ambiguous installed distribution metadata; refusing plugin staging")
-                available[key] = dist
+                available.setdefault(key, []).append(dist)
 
         queue = [selected]
         staged_names: set[str] = set()
@@ -488,6 +492,10 @@ class PluginManager:
             if dist_key in staged_names:
                 continue
             staged_names.add(dist_key)
+
+            matches = available.get(dist_key, [])
+            if len(matches) > 1:
+                raise PluginError("ambiguous installed distribution metadata; refusing plugin staging")
 
             files = dist.files
             if files is None:
@@ -529,9 +537,12 @@ class PluginManager:
                         continue
                 except Exception:
                     raise PluginError(f"distribution {dist_name!r} has invalid dependency metadata") from None
-                dependency = available.get(normalized(requirement.name))
-                if dependency is None:
+                matches = available.get(normalized(requirement.name), [])
+                if not matches:
                     raise PluginError(f"required plugin dependency {requirement.name!r} is not installed")
+                if len(matches) > 1:
+                    raise PluginError("ambiguous installed distribution metadata; refusing plugin staging")
+                dependency = matches[0]
                 installed_version = dependency.version
                 try:
                     if requirement.specifier and not requirement.specifier.contains(Version(installed_version), prereleases=True):
@@ -545,7 +556,8 @@ class PluginManager:
         return destination
 
     def _linux_command(self, executable: str, name: str, entry: Any,
-                       api_root_dir: Path, plugin_root_override: Optional[Path] = None) -> list[str]:
+                       api_root_dir: Path, work_dir: Path,
+                       plugin_root_override: Optional[Path] = None) -> list[str]:
         python = Path(sys.executable).resolve()
         base_roots = [Path("/usr"), Path("/bin"), Path("/sbin"), Path("/lib"), Path("/lib64")]
         args = [executable, "--die-with-parent", "--new-session", "--unshare-all",
@@ -604,6 +616,11 @@ class PluginManager:
         api_target = Path("/opt/api-sentinel")
         self._add_bwrap_dir(args, api_target)
         args.extend(["--ro-bind", str(api_root_dir), str(api_target)])
+        # bubblewrap closes inherited descriptors and has no option that keeps one open, so the result
+        # travels through a single pre-created file bound at a fixed path inside the sandbox.
+        result_target = Path("/work") / PLUGIN_OUTPUT_NAME
+        self._add_bwrap_dir(args, Path("/work"))
+        args.extend(["--bind", str(work_dir / PLUGIN_OUTPUT_NAME), str(result_target)])
         certs = Path("/etc/ssl/certs")
         if certs.is_dir():
             self._add_bwrap_dir(args, certs)
@@ -614,8 +631,8 @@ class PluginManager:
             "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
             "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp",
             "--setenv", "LANG", "C.UTF-8", "--chdir", "/tmp",
-            "--preserve-fds", "1", str(python), "-I", "-S", "-c", _PLUGIN_WORKER,
-            name, str(api_target), "3", str(plugin_target) if plugin_root_value else "",
+            str(python), "-I", "-S", "-c", _PLUGIN_WORKER,
+            name, str(api_target), str(result_target), str(plugin_target) if plugin_root_value else "",
             *self._entry_point_target(entry),
         ])
         return args
@@ -679,8 +696,9 @@ class PluginManager:
             if site_root.exists():
                 clauses.append(f"(deny file-read* (subpath {self._sbpl_literal(str(site_root))}))")
         profile = "\n".join(clauses)
+        result_path = (work_dir / PLUGIN_OUTPUT_NAME).resolve()
         return [sandbox_executable, "-p", profile, str(python), "-I", "-S", "-c", _PLUGIN_WORKER,
-                name, str(api_root_dir.resolve()), "3", self._plugin_root(entry),
+                name, str(api_root_dir.resolve()), str(result_path), plugin_root_value,
                 *self._entry_point_target(entry)]
 
     @staticmethod
@@ -707,14 +725,6 @@ class PluginManager:
             hard_cap = requested_hard if current_hard == resource.RLIM_INFINITY else min(requested_hard, current_hard)
             soft_cap = requested_soft if current_hard == resource.RLIM_INFINITY else min(requested_soft, current_hard)
             resource.setrlimit(resource_id, (min(soft_cap, hard_cap), hard_cap))
-
-    @staticmethod
-    def _prepare_sandbox_child(output_fd: int) -> None:
-        # Bubblewrap preserves fd 3 only; pin the result channel there to avoid fd gaps/leaks.
-        if output_fd != 3:
-            os.dup2(output_fd, 3, inheritable=True)
-            os.close(output_fd)
-        PluginManager._apply_resource_limits()
 
     @staticmethod
     def _terminate_sandbox(process: subprocess.Popen[Any]) -> None:
@@ -763,17 +773,15 @@ class PluginManager:
             api_module_copy = api_root_dir / "plugin_architecture.py"
             shutil.copyfile(Path(__file__).resolve(), api_module_copy)
             api_module_copy.chmod(0o400)
-            if backend == "seatbelt":
-                # Seatbelt grants writes only beneath work_dir; keep the result channel there.
-                output = (work_dir / "plugin-output.json").open("w+b")
-            else:
-                output = tempfile.TemporaryFile(mode="w+b")
-            output_fd = output.fileno()
+            # The worker writes its result into this pre-created file. Both sandboxes allow writes only
+            # beneath work_dir, and the parent reads the file only after the process has exited.
+            result_path = work_dir / PLUGIN_OUTPUT_NAME
+            result_path.touch(mode=0o600)
             process = None
             try:
                 if backend == "bubblewrap":
                     command = self._linux_command(sandbox_executable, name, entry, api_root_dir,
-                                                  staged_plugin_root)
+                                                  work_dir, staged_plugin_root)
                 else:
                     command = self._macos_command(sandbox_executable, name, entry,
                                                   work_dir, api_root_dir, staged_plugin_root)
@@ -784,22 +792,25 @@ class PluginManager:
                 process = subprocess.Popen(
                     command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, cwd=str(work_dir), env=env,
-                    pass_fds=(output_fd,), close_fds=True, start_new_session=True,
-                    preexec_fn=lambda: self._prepare_sandbox_child(output_fd) if os.name == "posix" else None,
+                    close_fds=True, start_new_session=True,
+                    preexec_fn=self._apply_resource_limits if os.name == "posix" else None,
                 )
                 try:
                     process.communicate(input=encoded_input, timeout=PLUGIN_TIMEOUT_SECONDS)
                 except subprocess.TimeoutExpired:
                     self._terminate_sandbox(process)
                     raise PluginError(f"plugin exceeded the {PLUGIN_TIMEOUT_SECONDS}-second time limit") from None
-                output.seek(0)
-                raw = output.read(MAX_PLUGIN_OUTPUT_BYTES + 1)
+                with result_path.open("rb") as handle:
+                    raw = handle.read(MAX_PLUGIN_OUTPUT_BYTES + 1)
+            except PluginError:
+                # PluginError subclasses ValueError, so it must be re-raised here, not rewrapped below.
+                if process is not None and process.poll() is None:
+                    self._terminate_sandbox(process)
+                raise
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 if process is not None and process.poll() is None:
                     self._terminate_sandbox(process)
                 raise PluginError(f"could not safely run the {backend} plugin sandbox: {type(exc).__name__}") from None
-            finally:
-                output.close()
 
             if process is None or process.returncode != 0:
                 code = process.returncode if process is not None else "not-started"
