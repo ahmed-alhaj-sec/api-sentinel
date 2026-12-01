@@ -1,0 +1,65 @@
+# Copy into .github/workflows/api-sentinel.yml after reviewing the target and scope.
+# This workflow is manual-only: do not expose API credentials to untrusted pull-request code.
+name: API Sentinel security gate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  api-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create identities file from protected secrets
+        shell: bash
+        env:
+          ALICE_TOKEN: ${{ secrets.ALICE_TOKEN }}
+          BOB_TOKEN: ${{ secrets.BOB_TOKEN }}
+        run: python3 examples/ci/create_identities.py --output identities.ci.json
+
+      - name: Run read-only API Sentinel scan
+        id: sentinel
+        uses: ./
+        continue-on-error: true
+        with:
+          url: ${{ vars.API_SENTINEL_URL }}
+          identities: identities.ci.json
+          allow-host: ${{ vars.API_SENTINEL_ALLOWED_HOST }}
+          fail-on: none
+          fail-on-undetermined: "false"
+          max-matrix-checks: "10000"
+          performance-output: api-sentinel-performance.json
+          json-output: api-sentinel-report.json
+          sarif-output: api-sentinel.sarif
+
+      - name: Apply the CI quality gate and write the job summary
+        if: always()
+        shell: bash
+        run: |
+          python3 api_sentinel.py --ci-evaluate api-sentinel-report.json \
+            --ci-policy examples/ci/ci-policy.json \
+            --ci-format github --ci-output "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SARIF
+        if: always() && hashFiles('api-sentinel.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: api-sentinel.sarif
+          category: api-sentinel
+
+      - name: Upload performance metrics
+        if: always() && hashFiles('api-sentinel-performance.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-sentinel-performance
+          path: api-sentinel-performance.json
+
+      - name: Remove temporary credentials file
+        if: always()
+        shell: bash
+        run: rm -f identities.ci.json

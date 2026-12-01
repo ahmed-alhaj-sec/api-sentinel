@@ -97,7 +97,7 @@ class Fixture:
         self.server.app = app
         self.server.errors = []
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
-        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
         self._thread.start()
 
     @property
@@ -105,8 +105,13 @@ class Fixture:
         return self.server.errors
 
     def close(self):
+        # Stop serve_forever and join its owner thread before the next fixture starts. This avoids
+        # accumulating short-lived loopback server threads during the 67-case characterization matrix.
         self.server.shutdown()
+        self._thread.join(timeout=2.0)
         self.server.server_close()
+        if self._thread.is_alive():
+            raise RuntimeError("loopback fixture server thread did not stop after shutdown")
 
     def __enter__(self):
         return self

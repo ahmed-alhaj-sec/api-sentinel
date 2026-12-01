@@ -51,6 +51,9 @@ def bob(**kw):
 
 
 def run_cli(argv):
+    # Loopback integration tests use a high explicit test rate; pacing itself is covered separately.
+    if "--rate-limit" not in argv:
+        argv = [*argv, "--rate-limit", "20"]
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = s.cli(argv)
@@ -343,3 +346,154 @@ def test_closed_target_in_plan_mode_is_a_transport_failure_not_a_crash():
         code, _, err = run_cli(["--yes-i-am-authorized", "--openapi", spec, "--base-url", f"http://127.0.0.1:{port}",
                                 "--identities", ids, "--output", str(Path(td) / "r.json")])
     assert code == s.EXIT_TRANSPORT and "Traceback" not in err
+
+
+# --- 0.14.0 bounded, same-origin pagination ----------------------------------
+
+class PaginatedCollection:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, req):
+        self.calls.append((req.token, req.query.get("page", "1")))
+        page = req.query.get("page", "1")
+        if req.token == "alice-token":
+            if page == "1":
+                return Resp(200, {"data": {"items": [{"id": "1001"}]}},
+                            headers={"Link": '</orders?page=2>; rel="next"'})
+            return Resp(200, {"items": [{"id": "1002"}]})
+        if req.token == "bob-token":
+            if page == "1":
+                return Resp(200, {"results": [{"id": "2001"}],
+                                    "pagination": {"next": "/orders?page=2"}})
+            return Resp(200, {"value": [{"id": "2002"}]})
+        return Resp(401, {"error": "unauthorized"})
+
+
+def test_discovery_reads_multiple_same_origin_pages_from_link_and_json_envelopes():
+    app = PaginatedCollection()
+    with Fixture(app) as fx:
+        disc = s.discover_owned_ids([alice(), bob()], fx.base + "/orders", OWN, 5, [], max_pages=3)
+    assert disc.owns == {"alice": ["1001", "1002"], "bob": ["2001", "2002"]}
+    assert [(row["identity"], row["pages"], row["status"]) for row in disc.per_identity] == [
+        ("alice", 2, "listed"), ("bob", 2, "listed")]
+    assert len(app.calls) == 4
+    assert disc.incomplete == []
+
+
+def test_discovery_refuses_cross_origin_next_links_and_marks_listing_incomplete():
+    calls = []
+
+    def app(req):
+        calls.append(req.path)
+        return Resp(200, [{"id": "1001"}], headers={"Link": '<https://other.example/orders?page=2>; rel="next"'})
+
+    with Fixture(app) as fx:
+        disc = s.discover_owned_ids([alice()], fx.base + "/orders", OWN, 5, [], max_pages=3)
+    assert calls == ["/orders"]
+    assert disc.owns == {"alice": ["1001"]}
+    assert disc.per_identity[0]["status"] == "partial"
+    assert "cross-origin" in disc.per_identity[0]["reason"]
+    assert len(disc.incomplete) == 1
+
+
+def test_discovery_page_limit_is_reported_instead_of_silently_passing():
+    app = PaginatedCollection()
+    with Fixture(app) as fx:
+        disc = s.discover_owned_ids([alice()], fx.base + "/orders", OWN, 5, [], max_pages=1)
+    assert disc.owns == {"alice": ["1001"]}
+    assert disc.per_identity[0]["status"] == "partial"
+    assert "page limit (1)" in disc.per_identity[0]["reason"]
+    assert disc.summary()["incomplete_listings"] == 1
+
+
+def test_discovery_does_not_guess_an_opaque_cursor_parameter():
+    def app(req):
+        return Resp(200, {"items": [{"id": "1001"}], "meta": {"next_cursor": "opaque-token"}})
+
+    with Fixture(app) as fx:
+        disc = s.discover_owned_ids([alice()], fx.base + "/orders", OWN, 5, [])
+    assert disc.owns == {"alice": ["1001"]}
+    assert disc.per_identity[0]["status"] == "partial"
+    assert "opaque cursor pagination is not followed" in disc.per_identity[0]["reason"]
+
+
+def test_discovery_marks_malformed_next_url_incomplete_without_crashing():
+    def app(req):
+        return Resp(200, {"items": [{"id": "1001"}], "next": "http://["})
+
+    with Fixture(app) as fx:
+        disc = s.discover_owned_ids([alice()], fx.base + "/orders", OWN, 5, [])
+    assert disc.owns == {"alice": ["1001"]}
+    assert disc.per_identity[0]["status"] == "partial"
+    assert "malformed URL reference" in disc.per_identity[0]["reason"]
+
+
+def test_list_items_handles_nested_and_odata_envelopes_but_refuses_ambiguous_arrays():
+    assert s._list_items({"data": {"items": [{"id": 1}]}}) == [{"id": 1}]
+    assert s._list_items({"value": [{"id": 2}], "count": 1}) == [{"id": 2}]
+    assert s._list_items({"items": [{"id": 1}], "results": [{"id": 2}]}) is None
+
+
+def test_discovery_page_limit_out_of_range_is_rejected_before_request():
+    rec = Recorder(OrdersApp({"GET": "allow"}))
+    with Fixture(rec) as fx:
+        try:
+            s.discover_owned_ids([alice()], fx.base + "/orders", OWN, 5, [], max_pages=26)
+        except s.ConfigError as exc:
+            assert "between 1 and 25" in str(exc)
+        else:
+            raise AssertionError("expected ConfigError")
+    assert rec.calls == []
+
+
+def test_location_header_resolves_one_child_resource_on_the_same_origin_only():
+    assert s._resource_id_from_location("/api/orders/5000", "https://api.example/api/orders") == "5000"
+    assert s._resource_id_from_location("https://api.example/api/orders/5001", "https://api.example/api/orders") == "5001"
+    assert s._resource_id_from_location("https://other.example/api/orders/5002", "https://api.example/api/orders") is None
+    assert s._resource_id_from_location("/api/orders/5003/items/1", "https://api.example/api/orders") is None
+    assert s._resource_id_from_location("/api/orders/a%2Fb", "https://api.example/api/orders") is None
+
+
+def test_stateful_create_accepts_location_only_response():
+    with Fixture(OrdersApp(create_responds="location")) as fx:
+        rid, fp, url = s._create_resource(alice(), fx.base + "/orders", {"item": "test"}, 5)
+    assert rid == "5000"
+    assert fp.status == 201 and fp.header_values["location"] == "/orders/5000"
+    assert url.endswith("/orders")
+
+
+def test_cli_reports_partial_discovery_as_incomplete_instead_of_a_clean_pass():
+    item_api = OrdersApp({"GET": "deny"})
+
+    class PartialApp:
+        def __call__(self, req):
+            if parts_of(req) == ["orders"] and req.method == "GET":
+                if req.token == "alice-token":
+                    return Resp(200, [{"id": "1001"}],
+                                headers={"Link": '<https://outside.example/orders?page=2>; rel="next"'})
+                if req.token == "bob-token":
+                    return Resp(200, [{"id": "2001"}])
+            return item_api(req)
+
+    with tempfile.TemporaryDirectory() as td, Fixture(PartialApp()) as fx:
+        ids = identities_file(td, [ALICE_ENTRY, BOB_ENTRY])
+        out = Path(td) / "r.json"
+        code, _, _ = run_cli(["--yes-i-am-authorized", "--url", fx.base + "/orders/{id}", "--identities", ids,
+                              "--discover", "--collection-url", fx.base + "/orders", "--output", str(out)])
+        report = json.loads(out.read_text(encoding="utf-8"))
+    assert code == s.EXIT_INCOMPLETE
+    assert report["status"] == "incomplete"
+    assert report["discovery"]["incomplete_listings"] == 1
+    assert any(f["check"] == "resource-discovery-incomplete" for f in report["findings"])
+
+
+def test_cli_rejects_out_of_range_discovery_page_limit_before_any_request():
+    rec = Recorder(OrdersApp({"GET": "allow"}))
+    with tempfile.TemporaryDirectory() as td, Fixture(rec) as fx:
+        ids = identities_file(td, [ALICE_ENTRY, BOB_ENTRY])
+        code, _, err = run_cli(["--yes-i-am-authorized", "--url", fx.base + "/orders/{id}", "--identities", ids,
+                                "--discover", "--collection-url", fx.base + "/orders",
+                                "--discovery-max-pages", "26", "--output", str(Path(td) / "r.json")])
+    assert code == s.EXIT_CONFIG and "between 1 and 25" in err
+    assert rec.calls == []

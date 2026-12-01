@@ -4,6 +4,7 @@
     python3 tests/authz_matrix/run_matrix.py                    # run and print the summary
     python3 tests/authz_matrix/run_matrix.py --write            # also write results.csv and docs/TEST_MATRIX_RESULTS.md
     python3 tests/authz_matrix/run_matrix.py --update-baseline  # re-pin baseline.json
+    python3 tests/authz_matrix/run_matrix.py --json-output PATH # write machine-readable results
 
 Counts are over a small, hand-built, adversarially chosen corpus. They are NOT detection rates.
 Exit code 1 means the harness itself has a problem: an unlabeled finding, a fixture error, an oracle the independent
@@ -21,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from authz_matrix import harness, scenarios  # noqa: E402
-from authz_matrix.harness import DEVIATIONS, OUTCOME_ORDER  # noqa: E402
+from authz_matrix.harness import DEVIATIONS, NEEDS_INPUT_STATES, OUTCOME_ORDER  # noqa: E402
 
 ROOT = HERE.parents[1]
 BASELINE = HERE / "baseline.json"
@@ -151,20 +152,98 @@ def main(argv):
     bad += [(r.case.id, "tool crash", r.tool_error) for r in results if r.tool_error]
     bad += [(t.case_id, "ORACLE NOT VERIFIED", f"{t.owner}>{t.accessor} {t.verb}: {t.verify_note}")
             for r in results for t in r.rows if not t.verified]
+    if tot["residue_left_on_target"]:
+        bad.append(("matrix", "target residue", tot["residue_left_on_target"]))
+    if c.get("FP", 0) or c.get("FN", 0) or c.get("ERROR", 0):
+        bad.append(("matrix", "unexpected FP/FN/ERROR", {k: c.get(k, 0) for k in ("FP", "FN", "ERROR")}))
+    if tot["scenarios"] != 27 or tot["cases"] != 67 or tot["accesses"] != 186:
+        bad.append(("matrix", "corpus size changed", {k: tot[k] for k in ("scenarios", "cases", "accesses")}))
+    for result in results:
+        for row in result.rows:
+            if row.label in (harness.POLICY, harness.INDET):
+                if not row.why.strip() or row.outcome not in (
+                    "UNDETERMINED", "UNDECIDABLE_FLAGGED", "UNDECIDABLE_SILENT", "NEEDS_INPUT"
+                ):
+                    bad.append((row.case_id, "invalid undecidable result", row.outcome, row.why))
+                continue
+            gap_ids = [g for g in row.gap.split(",") if g]
+            if (row.outcome in DEVIATIONS) != bool(gap_ids):
+                bad.append((row.case_id, "gap/deviation mismatch", row.owner, row.accessor, row.verb,
+                            row.outcome, row.gap))
+            for gap_id in gap_ids:
+                if gap_id not in scenarios.GAPS:
+                    bad.append((row.case_id, "unknown gap id", gap_id))
+            if row.state in NEEDS_INPUT_STATES or row.state in ("UNDETERMINED", "SKIPPED"):
+                if row.outcome in ("TP", "TN"):
+                    bad.append((row.case_id, "not-run state counted as pass", row.state, row.outcome))
+    by_id = {result.case.id: result for result in results}
+    for case_id, expected_code, report_written, minimum_findings in (
+        ("S18-cli-no-owns", 2, False, 0),
+        ("S19-cli-location-supported", 1, True, 1),
+        ("S20-cli-connection-reset", 4, False, 0),
+    ):
+        cli = by_id[case_id].cli or {}
+        if (cli.get("returncode") != expected_code or cli.get("report_written") is not report_written
+                or cli.get("report_findings", 0) < minimum_findings or cli.get("crashed")):
+            bad.append((case_id, "CLI contract mismatch", cli))
+    expected_cli_outcomes = {
+        "S18-cli-no-owns": "NEEDS_INPUT",
+        "S19-cli-location-supported": "TP",
+        "S20-cli-connection-reset": "NEEDS_INPUT",
+    }
+    for case_id, expected_outcome in expected_cli_outcomes.items():
+        if any(row.outcome != expected_outcome for row in by_id[case_id].rows):
+            bad.append((case_id, "CLI oracle outcome mismatch",
+                        [row.outcome for row in by_id[case_id].rows]))
+    profile = by_id["S13-profile-ignore-secure"]
+    profile_row = next(row for row in profile.rows if (row.owner, row.accessor) == ("alice", "bob"))
+    if profile_row.outcome != "TN" or any("still show the original owner" in evidence
+                                           for evidence in profile_row.evidence):
+        bad.append(("S13-profile-ignore-secure", "secure profile was misreported", profile_row.outcome,
+                    profile_row.evidence))
+    if "--update-baseline" not in argv and BASELINE.exists():
+        pinned = json.loads(BASELINE.read_text(encoding="utf-8"))
+        current = harness.snapshot(results)
+        changed = [key for key in sorted(set(pinned) | set(current)) if pinned.get(key) != current.get(key)]
+        if changed:
+            bad.append(("matrix", "pinned outcomes changed", [
+                f"{key}: {pinned.get(key)} -> {current.get(key)}" for key in changed[:10]
+            ]))
     for b in bad:
-        print("HARNESS PROBLEM:", b)
+        print("MATRIX VALIDATION FAILURE:", b)
     for t, msg in prediction_mismatches(results):
+        bad.append((t.case_id, "prediction mismatch", t.owner, t.accessor, t.verb, msg))
         print(f"PREDICTION MISMATCH {t.case_id} {t.owner}>{t.accessor} {t.verb} ({t.label}): {msg}")
     if "--update-baseline" in argv:
         BASELINE.write_text(json.dumps(harness.snapshot(results), indent=1) + "\n", encoding="utf-8")
         print("baseline written:", BASELINE)
+    if "--json-output" in argv:
+        try:
+            output_arg = argv[argv.index("--json-output") + 1]
+        except IndexError:
+            raise SystemExit("--json-output needs a path")
+        payload = {
+            "summary": tot,
+            "counts": dict(c),
+            "results": [{
+                "case_id": r.case.id,
+                "rows": [__import__("dataclasses").asdict(row) for row in r.rows],
+                "unlabeled": r.unlabeled,
+                "fixture_errors": r.fixture_errors,
+                "cli": r.cli,
+                "tool_error": r.tool_error,
+                "requests": r.requests,
+                "residue": r.residue,
+            } for r in results],
+        }
+        Path(output_arg).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print("wrote machine-readable matrix results:", output_arg)
     if "--write" in argv:
         write_csv(results, HERE / "results.csv")
         (ROOT / "docs").mkdir(exist_ok=True)
         (ROOT / "docs" / "TEST_MATRIX_RESULTS.md").write_text(render_md(results), encoding="utf-8")
         print("wrote results.csv and docs/TEST_MATRIX_RESULTS.md")
-    harness_broken = bool(bad) or c.get("ERROR", 0) > 0
-    return 1 if harness_broken else 0
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

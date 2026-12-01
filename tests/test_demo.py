@@ -70,6 +70,9 @@ def demo_server(secure: bool):
 
 
 def _cli(argv):
+    # The dedicated request-safety tests assert pacing; keep loopback demo tests quick.
+    if "--rate-limit" not in argv:
+        argv = [*argv, "--rate-limit", "20"]
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = s.cli(argv)

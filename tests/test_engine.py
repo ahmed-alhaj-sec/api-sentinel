@@ -68,7 +68,7 @@ def test_vulnerable_cross_user_read_is_confirmed_with_evidence():
     c = confirmed(found)
     assert len(c) == 1, found
     assert c[0].details["owner_identity"] == "alice" and c[0].details["accessing_identity"] == "bob"
-    assert c[0].details["http_status"] == 200 and c[0].severity == "critical"
+    assert c[0].details["http_status"] == 200 and c[0].severity == "high"
     assert any("resource_id=1001" in e for e in c[0].evidence)
 
 
@@ -159,10 +159,12 @@ def test_child_with_an_owner_check_is_not_confirmed():
     assert confirmed(found) == []
 
 
-def test_partial_status_view_is_silent_by_design():
+def test_partial_status_view_is_undetermined_not_silent_or_confirmed():
     with Fixture(OrdersApp({"GET": "partial_status"})) as fx:
         found, _ = s.run_authorization_matrix(fx.base + ORDERS, [alice(), bob()], "GET", OWN, 5)
-    assert confirmed(found) == [] and undetermined(found) == []
+    assert confirmed(found) == []
+    assert len(undetermined(found)) == 1
+    assert "status-only" in " ".join(undetermined(found)[0].evidence)
 
 
 def test_a_parameter_with_no_value_for_an_identity_is_a_configuration_error():
@@ -216,18 +218,18 @@ def test_a_write_that_has_no_effect_is_not_a_finding():
     assert any(f.check == "stateful-no-effect" and f.method == "PATCH" for f in found)
 
 
-def test_a_write_applied_despite_a_403_is_critical():
+def test_a_write_applied_despite_a_403_is_confirmed_high_not_critical():
     with Fixture(OrdersApp({"GET": "deny", "PATCH": "blind", "DELETE": "deny"})) as fx:
         found = _stateful(fx, [alice(()), bob(())])
     hits = [f for f in found if f.check == "stateful-authorization-boundary"]
-    assert len(hits) == 1 and hits[0].method == "PATCH" and hits[0].severity == "critical"
+    assert len(hits) == 1 and hits[0].method == "PATCH" and hits[0].severity == "high"
 
 
-def test_a_non_owner_put_that_is_applied_is_critical():
+def test_a_non_owner_put_that_is_applied_is_confirmed_high_not_critical():
     with Fixture(OrdersApp({"GET": "deny", "PATCH": "unsupported", "PUT": "allow", "DELETE": "deny"})) as fx:
         found = _stateful(fx, [alice(()), bob(())])
     hits = [f for f in found if f.check == "stateful-authorization-boundary"]
-    assert len(hits) == 1 and hits[0].method == "PUT" and hits[0].severity == "critical"
+    assert len(hits) == 1 and hits[0].method == "PUT" and hits[0].severity == "high"
 
 
 def test_a_put_the_target_rejects_as_malformed_is_undetermined_not_silent():
@@ -314,7 +316,7 @@ def test_report_categories_partition_the_findings():
     assert [f["category"] for f in rep["findings"]] == ["confirmed", "undetermined", "incomplete", "residue", "info"]
     assert rep["summary"] == {"confirmed": 1, "undetermined": 1, "incomplete": 1, "residue": 1, "info": 1}
     assert sum(rep["summary"].values()) == len(findings)
-    assert rep["version"] == s.__version__ and rep["schema_version"] == 2 and rep["status"] == "incomplete"
+    assert rep["version"] == s.__version__ and rep["schema_version"] == 5 and rep["status"] == "incomplete"
 
 
 def test_sarif_contains_only_confirmed_findings_and_the_tool_version():

@@ -52,7 +52,20 @@
       },
       "get": {
         "operationId": "listOrders",
-        "summary": "List orders"
+        "summary": "List orders",
+        "responses": {
+          "200": {
+            "description": "A list of orders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/Order" }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/users/{user_id}/orders": {
@@ -68,11 +81,28 @@
               "type": "string"
             }
           }
-        ]
+        ],
+        "responses": {
+          "200": {
+            "description": "A user's orders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/Order" }
+                }
+              }
+            }
+          }
+        }
       }
     }
   },
+  "security": [{ "BearerAuth": [] }],
   "components": {
+    "securitySchemes": {
+      "BearerAuth": { "type": "http", "scheme": "bearer" }
+    },
     "schemas": {
       "Order": {
         "type": "object",

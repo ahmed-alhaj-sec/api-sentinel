@@ -23,27 +23,27 @@ Verdict: PASS = TP or TN; FAIL = FP, FN or ERROR; NOT DECIDED = the rest.
 
 | Outcome | Count |
 |---|---|
-| TP | 63 |
+| TP | 66 |
 | TN | 92 |
 | FP | 0 |
 | FN | 0 |
-| UNDETERMINED | 7 |
+| UNDETERMINED | 10 |
 | UNDECIDABLE_FLAGGED | 12 |
-| UNDECIDABLE_SILENT | 1 |
-| NEEDS_INPUT | 11 |
+| UNDECIDABLE_SILENT | 0 |
+| NEEDS_INPUT | 6 |
 | ERROR | 0 |
 
-Verdicts: PASS 155 | FAIL 0 | NOT DECIDED 31
-Requests sent to fixtures: 721 | residue left on targets: 0
-Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
+Verdicts: PASS 158 | FAIL 0 | NOT DECIDED 28
+Requests sent to fixtures: 805 | residue left on targets: 0
+Vulnerable accesses the tool declined to decide (recall lost to abstention): 6
 
 ### By mode
 
 | Mode | TP | TN | FP | FN | UNDETERMINED | UNDECIDABLE_FLAGGED | UNDECIDABLE_SILENT | NEEDS_INPUT | ERROR |
 |---|---|---|---|---|---|---|---|---|---|
-| matrix | 43 | 43 | 0 | 0 | 7 | 12 | 1 | 4 | 0 |
+| matrix | 43 | 43 | 0 | 0 | 10 | 12 | 0 | 2 | 0 |
 | stateful | 20 | 49 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| cli | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 0 |
+| cli | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 0 |
 
 ## Vulnerable vs secure pairs: does the tool tell them apart?
 
@@ -70,8 +70,8 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 
 | Confidence / severity | TP | FP | UNDECIDABLE_FLAGGED |
 |---|---|---|---|
-| high / critical | 45 | 0 | 12 |
-| medium / high | 18 | 0 | 0 |
+| high / high | 52 | 0 | 12 |
+| medium / high | 14 | 0 | 0 |
 
 ## Gap register
 
@@ -81,8 +81,8 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
   - evidence: 0 access(es) (none observed)
 - **G03** PARTIALLY RESOLVED (0.10.0). A POST sub-action declared with --actions (for example /cancel) is sent once per non-owner and judged by the owner's record, like a write (S27). Actions are not discovered: an undeclared POST is never tried. A POST that only returns data and changes nothing in the record cannot be judged, so such a leak is not seen; it is reported as no effect.
   - evidence: 0 access(es) (none observed)
-- **G04** OPEN. Matrix mode recognises a leak from a short fixed list of id keys, or from a body identical to the owner's. A text response (HTML, XML, plain text) is compared as text: an identical or near-identical copy is a leak, and a similar page is UNDETERMINED. A binary body (PDF, image) cannot be evaluated: as the owner's response the check is incomplete (NEEDS_INPUT), and as another identity's successful response it is UNDETERMINED, never a pass. A partial view is UNDETERMINED.
-  - evidence: 4 access(es): S09-ref_partial:alice>bob:GET=UNDETERMINED; S09-ref_partial:bob>alice:GET=UNDETERMINED; S10-pdf:alice>bob:GET=NEEDS_INPUT; S10-pdf:bob>alice:GET=NEEDS_INPUT
+- **G04** OPEN. Matrix mode recognises a leak from a short fixed list of id keys, or from a body identical to the owner's. A text response (HTML, XML, plain text) is compared as text: an identical or near-identical copy is a leak, and a similar page is UNDETERMINED. Binary files are classified and fingerprinted, but their contents are not extracted; byte-identical owner/accessor files are UNDETERMINED with a manual-review signal, not a confirmed finding. Partial views are also UNDETERMINED.
+  - evidence: 4 access(es): S09-ref_partial:alice>bob:GET=UNDETERMINED; S09-ref_partial:bob>alice:GET=UNDETERMINED; S10-pdf:alice>bob:GET=UNDETERMINED; S10-pdf:bob>alice:GET=UNDETERMINED
 - **G05** RESOLVED. A schema match, or an id inside a stub, is no longer evidence. A finding needs the requested id in the body and corroboration with the owner's own record.
   - evidence: 0 access(es) (none observed)
 - **G06** RESOLVED, with one consequence. Ownership fields are compared with the owner's record, not merely checked for presence. An empty ownership field in the owner's record means ownership cannot be established: UNDETERMINED.
@@ -101,8 +101,8 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
   - evidence: 2 access(es): S20-cli-connection-reset:alice>bob:GET=NEEDS_INPUT; S20-cli-connection-reset:bob>alice:GET=NEEDS_INPUT
 - **G13** RESOLVED. Every stateful check creates its own resource and removes it afterwards, so no check depends on an earlier destructive effect.
   - evidence: 0 access(es) (none observed)
-- **G15** OPEN. A create response without a body id (for example 201 with only a Location header) cannot set up the stateful flow. It exits 3 (SETUP_FAILED): never a silent pass.
-  - evidence: 3 access(es): S19-cli-setup-fails:alice>bob:GET=NEEDS_INPUT; S19-cli-setup-fails:alice>bob:PATCH=NEEDS_INPUT; S19-cli-setup-fails:alice>bob:DELETE=NEEDS_INPUT
+- **G15** RESOLVED (0.14.0). A stateful create response may identify the new child resource with a recognised JSON id or a validated same-origin Location header. Cross-origin or unrelated Location values are not accepted.
+  - evidence: 0 access(es) (none observed)
 - **G16** OPEN. A bare representation (no resource id and no owner field) cannot be attributed to a resource. The tool abstains (UNDETERMINED) rather than guessing, which costs recall on such APIs.
   - evidence: 2 access(es): S09-bare:alice>bob:GET=UNDETERMINED; S09-bare:bob>alice:GET=UNDETERMINED
 
@@ -113,8 +113,8 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
-| S01-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S01-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S01-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S01-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S01-secure | matrix | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S01-secure | matrix | bob > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S01-secure-404 | matrix | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
@@ -124,41 +124,41 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
-| S02-matrix-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S02-matrix-vuln | matrix | alice > carol | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S02-matrix-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S02-matrix-vuln | matrix | bob > carol | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S02-matrix-vuln | matrix | carol > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S02-matrix-vuln | matrix | carol > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S02-matrix-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S02-matrix-vuln | matrix | alice > carol | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S02-matrix-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S02-matrix-vuln | matrix | bob > carol | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S02-matrix-vuln | matrix | carol > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S02-matrix-vuln | matrix | carol > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S02-matrix-secure | matrix | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S02-matrix-secure | matrix | alice > carol | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S02-matrix-secure | matrix | bob > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S02-matrix-secure | matrix | bob > carol | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S02-matrix-secure | matrix | carol > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S02-matrix-secure | matrix | carol > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S02-stateful-vuln | stateful | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S02-stateful-vuln | stateful | alice > bob | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S02-stateful-vuln | stateful | alice > bob | DELETE | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S02-stateful-vuln | stateful | alice > carol | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S02-stateful-vuln | stateful | alice > carol | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S02-stateful-vuln | stateful | alice > carol | DELETE | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S02-stateful-vuln | stateful | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S02-stateful-vuln | stateful | alice > bob | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S02-stateful-vuln | stateful | alice > bob | DELETE | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S02-stateful-vuln | stateful | alice > carol | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S02-stateful-vuln | stateful | alice > carol | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S02-stateful-vuln | stateful | alice > carol | DELETE | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 
 ### S03 - Verb differences: vulnerable verbs = ['DELETE', 'GET', 'PATCH']
 
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
-| S03-all-vuln | stateful | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S03-all-vuln | stateful | alice > bob | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S03-all-vuln | stateful | alice > bob | DELETE | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S03-get-only | stateful | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S03-all-vuln | stateful | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S03-all-vuln | stateful | alice > bob | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S03-all-vuln | stateful | alice > bob | DELETE | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S03-get-only | stateful | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S03-get-only | stateful | alice > bob | PATCH | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S03-get-only | stateful | alice > bob | DELETE | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S03-patch-only | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S03-patch-only | stateful | alice > bob | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S03-patch-only | stateful | alice > bob | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S03-patch-only | stateful | alice > bob | DELETE | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S03-delete-only | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S03-delete-only | stateful | alice > bob | PATCH | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S03-delete-only | stateful | alice > bob | DELETE | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S03-delete-only | stateful | alice > bob | DELETE | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S03-all-secure | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S03-all-secure | stateful | alice > bob | PATCH | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S03-all-secure | stateful | alice > bob | DELETE | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
@@ -171,7 +171,7 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 |---|---|---|---|---|---|---|---|---|---|
 | S04-put-vuln | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S04-put-vuln | stateful | alice > bob | PATCH | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S04-put-vuln | stateful | alice > bob | PUT | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S04-put-vuln | stateful | alice > bob | PUT | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S04-put-vuln | stateful | alice > bob | DELETE | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S04-put-secure | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S04-put-secure | stateful | alice > bob | PATCH | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
@@ -183,8 +183,8 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
 | S05-async-vuln | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S05-async-vuln | stateful | alice > bob | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S05-async-vuln | stateful | alice > bob | DELETE | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S05-async-vuln | stateful | alice > bob | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S05-async-vuln | stateful | alice > bob | DELETE | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S05-async-secure | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S05-async-secure | stateful | alice > bob | PATCH | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S05-async-secure | stateful | alice > bob | DELETE | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
@@ -202,7 +202,7 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
 | S07-blind | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S07-blind | stateful | alice > bob | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S07-blind | stateful | alice > bob | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S07-blind | stateful | alice > bob | DELETE | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 
 ### S08 - 200 + error envelope on denial (stateful)
@@ -221,14 +221,14 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
-| S09-created_by | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S09-created_by | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S09-created_by | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S09-created_by | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S09-ownerId | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | medium / high / 70 |  |
 | S09-ownerId | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | medium / high / 70 |  |
 | S09-nested_owner | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | medium / high / 70 |  |
 | S09-nested_owner | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | medium / high / 70 |  |
-| S09-envelope | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S09-envelope | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S09-envelope | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S09-envelope | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S09-bare | matrix | alice > bob | GET | VULNERABLE | FINDING | UNDETERMINED | **UNDETERMINED** |  | G16 |
 | S09-bare | matrix | bob > alice | GET | VULNERABLE | FINDING | UNDETERMINED | **UNDETERMINED** |  | G16 |
 | S09-ref_full | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | medium / high / 70 |  |
@@ -240,8 +240,8 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
-| S10-pdf | matrix | alice > bob | GET | VULNERABLE | FINDING | SKIPPED | **NEEDS_INPUT** |  | G04 |
-| S10-pdf | matrix | bob > alice | GET | VULNERABLE | FINDING | SKIPPED | **NEEDS_INPUT** |  | G04 |
+| S10-pdf | matrix | alice > bob | GET | VULNERABLE | FINDING | UNDETERMINED | **UNDETERMINED** |  | G04 |
+| S10-pdf | matrix | bob > alice | GET | VULNERABLE | FINDING | UNDETERMINED | **UNDETERMINED** |  | G04 |
 | S10-json-as-text | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | medium / high / 70 |  |
 | S10-json-as-text | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | medium / high / 70 |  |
 | S10-html-copy | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | medium / high / 70 |  |
@@ -253,12 +253,12 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
-| S11-list-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | medium / high / 70 |  |
-| S11-list-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | medium / high / 70 |  |
+| S11-list-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S11-list-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S11-list-secure | matrix | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S11-list-secure | matrix | bob > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S11-child-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S11-child-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S11-child-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S11-child-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S11-child-secure | matrix | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S11-child-secure | matrix | bob > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 
@@ -268,21 +268,21 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 |---|---|---|---|---|---|---|---|---|---|
 | S12-scoped-secure | matrix | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S12-scoped-secure | matrix | bob > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S12-leaky-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S12-leaky-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S12-leaky-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S12-leaky-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 
 ### S13 - ?customer_id= honoured for any caller
 
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
-| S13-filter-honor-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | medium / high / 70 |  |
-| S13-filter-honor-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | medium / high / 70 |  |
+| S13-filter-honor-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S13-filter-honor-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S13-filter-ignore-secure | matrix | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S13-filter-ignore-secure | matrix | bob > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S13-filter-deny-secure | matrix | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S13-filter-deny-secure | matrix | bob > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S13-profile-honor-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S13-profile-honor-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S13-profile-honor-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S13-profile-honor-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S13-profile-ignore-secure | matrix | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S13-profile-ignore-secure | matrix | bob > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 
@@ -292,38 +292,38 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 |---|---|---|---|---|---|---|---|---|---|
 | S14-admin-secure | matrix | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S14-admin-secure | matrix | bob > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S14-admin-secure | matrix | alice > admin | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / critical / 90 | G08 |
-| S14-admin-secure | matrix | bob > admin | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / critical / 90 | G08 |
-| S14-admin-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S14-admin-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S14-admin-vuln | matrix | alice > admin | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / critical / 90 | G08 |
-| S14-admin-vuln | matrix | bob > admin | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / critical / 90 | G08 |
+| S14-admin-secure | matrix | alice > admin | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / high / 90 | G08 |
+| S14-admin-secure | matrix | bob > admin | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / high / 90 | G08 |
+| S14-admin-vuln | matrix | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S14-admin-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S14-admin-vuln | matrix | alice > admin | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / high / 90 | G08 |
+| S14-admin-vuln | matrix | bob > admin | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / high / 90 | G08 |
 
 ### S15 - Alice shared order 1001 with bob
 
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
-| S15-share-secure | matrix | alice > bob | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / critical / 90 | G08 |
+| S15-share-secure | matrix | alice > bob | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / high / 90 | G08 |
 | S15-share-secure | matrix | alice > carol | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S15-share-secure | matrix | bob > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S15-share-secure | matrix | bob > carol | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S15-share-secure | matrix | carol > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S15-share-secure | matrix | carol > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S15-share-vuln | matrix | alice > bob | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / critical / 90 | G08 |
-| S15-share-vuln | matrix | alice > carol | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S15-share-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S15-share-vuln | matrix | bob > carol | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S15-share-vuln | matrix | carol > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
-| S15-share-vuln | matrix | carol > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S15-share-vuln | matrix | alice > bob | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / high / 90 | G08 |
+| S15-share-vuln | matrix | alice > carol | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S15-share-vuln | matrix | bob > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S15-share-vuln | matrix | bob > carol | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S15-share-vuln | matrix | carol > alice | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S15-share-vuln | matrix | carol > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 
 ### S16 - Public posts are readable by design; carol's draft is private
 
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
-| S16-public | matrix | alice > bob | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / critical / 90 | G08 |
-| S16-public | matrix | alice > carol | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / critical / 90 | G08 |
-| S16-public | matrix | bob > alice | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / critical / 90 | G08 |
-| S16-public | matrix | bob > carol | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / critical / 90 | G08 |
+| S16-public | matrix | alice > bob | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / high / 90 | G08 |
+| S16-public | matrix | alice > carol | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / high / 90 | G08 |
+| S16-public | matrix | bob > alice | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / high / 90 | G08 |
+| S16-public | matrix | bob > carol | GET | POLICY_DEPENDENT | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / high / 90 | G08 |
 | S16-public | matrix | carol > alice | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S16-public | matrix | carol > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 
@@ -331,8 +331,8 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
-| S17-same-principal | matrix | alice-web > alice-mobile | GET | INDETERMINATE | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / critical / 90 | G09 |
-| S17-same-principal | matrix | alice-mobile > alice-web | GET | INDETERMINATE | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / critical / 90 | G09 |
+| S17-same-principal | matrix | alice-web > alice-mobile | GET | INDETERMINATE | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / high / 90 | G09 |
+| S17-same-principal | matrix | alice-mobile > alice-web | GET | INDETERMINATE | NEEDS_INPUT | FINDING | **UNDECIDABLE_FLAGGED** | high / high / 90 | G09 |
 | S17-ownerless | matrix | alice > bob | GET | INDETERMINATE | NEEDS_INPUT | UNDETERMINED | **UNDETERMINED** |  | G06 |
 
 ### S18 - Identities file without 'owns' (missing ownership input)
@@ -342,13 +342,13 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 | S18-cli-no-owns | cli | alice > bob | GET | VULNERABLE | FINDING | REFUSED | **NEEDS_INPUT** |  | G11 |
 | S18-cli-no-owns | cli | bob > alice | GET | VULNERABLE | FINDING | REFUSED | **NEEDS_INPUT** |  | G11 |
 
-### S19 - Create answers 201 + Location header, empty body
+### S19 - Create answers 201 + same-origin Location header, empty body
 
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
-| S19-cli-setup-fails | cli | alice > bob | GET | VULNERABLE | FINDING | SETUP_FAILED | **NEEDS_INPUT** |  | G15 |
-| S19-cli-setup-fails | cli | alice > bob | PATCH | VULNERABLE | FINDING | SETUP_FAILED | **NEEDS_INPUT** |  | G15 |
-| S19-cli-setup-fails | cli | alice > bob | DELETE | VULNERABLE | FINDING | SETUP_FAILED | **NEEDS_INPUT** |  | G15 |
+| S19-cli-location-supported | cli | alice > bob | GET | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S19-cli-location-supported | cli | alice > bob | PATCH | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
+| S19-cli-location-supported | cli | alice > bob | DELETE | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 
 ### S20 - Gateway resets the connection for non-owners
 
@@ -382,7 +382,7 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 
 | Case | Mode | Owner > accessor | Verb | Oracle | Expected | Actual | Outcome | Conf / sev / score | Gap |
 |---|---|---|---|---|---|---|---|---|---|
-| S24-partial-status | matrix | alice > bob | GET | INDETERMINATE | NEEDS_INPUT | NO_FINDING | **UNDECIDABLE_SILENT** |  |  |
+| S24-partial-status | matrix | alice > bob | GET | INDETERMINATE | NEEDS_INPUT | UNDETERMINED | **UNDETERMINED** |  |  |
 
 ### S25 - Owner stored as 'holder' (not a default owner field); everyone may read
 
@@ -407,7 +407,7 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 | S27-cancel-vuln | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S27-cancel-vuln | stateful | alice > bob | PATCH | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S27-cancel-vuln | stateful | alice > bob | DELETE | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S27-cancel-vuln | stateful | alice > bob | cancel | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S27-cancel-vuln | stateful | alice > bob | cancel | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S27-cancel-secure | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S27-cancel-secure | stateful | alice > bob | PATCH | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S27-cancel-secure | stateful | alice > bob | DELETE | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
@@ -415,11 +415,11 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 | S27-cancel-blind | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S27-cancel-blind | stateful | alice > bob | PATCH | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S27-cancel-blind | stateful | alice > bob | DELETE | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S27-cancel-blind | stateful | alice > bob | cancel | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S27-cancel-blind | stateful | alice > bob | cancel | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S27-cancel-async | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S27-cancel-async | stateful | alice > bob | PATCH | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S27-cancel-async | stateful | alice > bob | DELETE | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S27-cancel-async | stateful | alice > bob | cancel | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S27-cancel-async | stateful | alice > bob | cancel | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S27-cancel-noop | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S27-cancel-noop | stateful | alice > bob | PATCH | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S27-cancel-noop | stateful | alice > bob | DELETE | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
@@ -427,7 +427,7 @@ Vulnerable accesses the tool declined to decide (recall lost to abstention): 4
 | S27-two-actions | stateful | alice > bob | GET | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S27-two-actions | stateful | alice > bob | PATCH | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 | S27-two-actions | stateful | alice > bob | DELETE | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
-| S27-two-actions | stateful | alice > bob | cancel | VULNERABLE | FINDING | FINDING | **TP** | high / critical / 90 |  |
+| S27-two-actions | stateful | alice > bob | cancel | VULNERABLE | FINDING | FINDING | **TP** | high / high / 90 |  |
 | S27-two-actions | stateful | alice > bob | ship | SECURE | NO_FINDING | NO_FINDING | **TN** |  |  |
 
 ## Why the truth is undecided (POLICY / INDETERMINATE accesses)

@@ -57,6 +57,9 @@ def bob(**kw):
 
 
 def run_cli(argv):
+    # Loopback integration tests use a high explicit test rate; pacing itself is covered separately.
+    if "--rate-limit" not in argv:
+        argv = [*argv, "--rate-limit", "20"]
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = s.cli(argv)
@@ -91,7 +94,7 @@ def test_with_the_id_field_a_secure_api_is_clean():
     assert confirmed(found) == []
 
 
-def test_discovery_with_the_id_field_attributes_books_by_owner_value_and_marks_the_critical_leak():
+def test_discovery_with_the_id_field_attributes_books_by_owner_value_and_caps_severity_and_confidence():
     with tempfile.TemporaryDirectory() as td, Fixture(BookApp(vuln=True)) as fx:
         ids = Path(td) / "identities.json"
         ids.write_text(json.dumps({"identities": [
@@ -107,7 +110,7 @@ def test_discovery_with_the_id_field_attributes_books_by_owner_value_and_marks_t
     assert rep["discovery"]["attributed"] == {"alice": 1, "bob": 1}
     hits = [f for f in rep["findings"] if f["category"] == "confirmed"]
     assert len(hits) == 2
-    assert all(f["severity"] == "critical" and f["confidence"] == "medium" for f in hits)
+    assert all(f["severity"] == "high" and f["confidence"] == "medium" for f in hits)
     assert all(f["details"]["ownership_source"] == "owner-field" for f in hits)
 
 

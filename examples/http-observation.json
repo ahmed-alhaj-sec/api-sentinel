@@ -1,0 +1,15 @@
+{
+  "request": {
+    "url": "https://staging.example.test/account",
+    "headers": {
+      "Authorization": "Bearer REDACTED"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Set-Cookie": "session=REDACTED; Path=/; Secure; HttpOnly; SameSite=Lax",
+      "Cache-Control": "private, no-store"
+    }
+  }
+}

@@ -153,6 +153,9 @@ class ListingApp:
 # --- Running the CLI --------------------------------------------------------------------------------------------------
 
 def run_cli(argv):
+    # Loopback integration tests use a high explicit test rate; pacing itself is covered separately.
+    if "--rate-limit" not in argv:
+        argv = [*argv, "--rate-limit", "20"]
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = s.cli(argv)
@@ -197,8 +200,9 @@ def test_body_kinds_are_json_text_or_other():
     for ctype in ("text/html; charset=utf-8", "text/plain", "application/xml", "application/atom+xml",
                   "application/xhtml+xml"):
         assert s._body_kind(fp("x", ctype)) == "text", ctype
-    for ctype in ("application/pdf", "image/png", "application/octet-stream", ""):
-        assert s._body_kind(fp("x", ctype)) == "other", ctype
+    for ctype, expected in (("application/pdf", "pdf"), ("image/png", "image"),
+                            ("application/octet-stream", "other"), ("", "other")):
+        assert s._body_kind(fp("x", ctype)) == expected, ctype
 
 
 def test_an_id_matches_only_as_a_whole_token():
@@ -245,7 +249,7 @@ def test_a_copy_of_the_template_for_another_order_is_not_evidence_about_this_one
 
 def test_an_unreadable_success_in_another_representation_is_undetermined():
     judgement = s._judge_unevaluated("1001", "json", fp("%PDF-1.4 order 1001", "application/pdf"))
-    assert judgement.verdict == "undetermined" and "does not evaluate" in judgement.reasons[0], judgement
+    assert judgement.verdict == "undetermined" and "file type" in judgement.reasons[0], judgement
 
 
 def test_an_error_an_empty_body_or_an_unrelated_page_is_not_evidence():
@@ -333,7 +337,7 @@ def test_a_pdf_for_another_identity_is_undetermined_not_silent():
     run = run_matrix(PageApp(bob="pdf"))
     assert run.code == s.EXIT_UNDETERMINED, run.console
     reasons = evidence_of(run.findings, "undetermined")
-    assert any("application/pdf" in text and "does not evaluate" in text for text in reasons), reasons
+    assert any("file type and bounded fingerprint" in text for text in reasons), reasons
 
 
 def test_a_json_response_naming_the_record_to_a_text_owner_is_undetermined():
@@ -364,13 +368,16 @@ def test_an_owner_page_without_the_id_stops_the_check_and_no_one_else_is_asked()
     assert any("does not contain resource_id=1001" in text for text in reasons), reasons
 
 
-def test_an_owner_pdf_stops_the_check_and_no_one_else_is_asked():
-    app = PageApp(owner="pdf")
+def test_an_owner_pdf_is_fingerprinted_and_compared_without_claiming_a_confirmed_leak():
+    app = PageApp(owner="pdf", bob="copy")
     run = run_matrix(app)
-    assert run.code == s.EXIT_INCOMPLETE, run.console
-    assert all(token == "alice-token" for token, _ in app.seen), app.seen
-    reasons = evidence_of(run.findings, "incomplete")
-    assert any("application/pdf" in text and "does not evaluate" in text for text in reasons), reasons
+    assert run.code == s.EXIT_UNDETERMINED, run.console
+    assert any(token == "bob-token" for token, _ in app.seen), app.seen
+    reasons = evidence_of(run.findings, "undetermined")
+    assert any("byte-identical pdf" in text and "human" not in text for text in reasons), reasons
+    finding = of(run.findings, "undetermined")[0]
+    assert finding["details"]["response_intelligence"]["media_kind"] == "pdf"
+    assert finding["details"]["response_intelligence"]["sha256_prefix"]
 
 
 def test_a_collection_listing_in_text_is_incomplete_because_collections_are_judged_only_as_json():

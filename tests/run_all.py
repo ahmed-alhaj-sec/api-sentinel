@@ -1,45 +1,99 @@
 #!/usr/bin/env python3
-"""Run every test in this repository with the standard library only (pytest is optional).
+"""Run every unit-test group in an isolated pytest process, then the synthetic authz matrix.
 
     python3 tests/run_all.py
 
-A test is a module-level function named test_* in a tests/test_*.py file. It passes when it returns normally.
-Exit code: 0 when every test passes, 1 otherwise. `python3 -m pytest tests` also works if pytest is installed.
+The split keeps fixture servers, subprocesses and process-wide monkeypatches isolated while
+still making this one command the complete verification entry point.
 """
 from __future__ import annotations
 
+import argparse
 import importlib.util
+import subprocess
 import sys
-import traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent))  # the api_sentinel module
-sys.path.insert(0, str(HERE))         # helper modules that sit next to the tests
+ROOT = HERE.parent
+
+GROUPS = (
+    ("false-positive", "False-positive controls, text, IDs, report integrity and CLI", (
+        "test_fp_reduction_coverage.py", "test_text_bodies.py", "test_id_field.py",
+        "test_validation_integrity.py", "test_cli.py",
+    )),
+    ("engine", "Engine and recheck flows", (
+        "test_engine.py", "test_recheck.py", "test_stateful_recheck.py",
+    )),
+    ("authorization", "Authorization policy, identity, discovery, resources and calibration", (
+        "test_authorization_policy.py", "test_identity_independence.py", "test_identity_validation.py",
+        "test_discovery.py", "test_resource_graph.py", "test_calibration.py", "test_matrix.py",
+    )),
+    ("response", "OpenAPI, request safety, actions, cleanup and response intelligence", (
+        "test_openapi.py", "test_request_safety.py", "test_post_actions.py",
+        "test_cleanup_safety.py", "test_response_intelligence.py", "test_response_limits.py",
+        "test_input_size_limits.py",
+    )),
+    ("outputs", "Scope, outputs and local demos", (
+        "test_scope.py", "test_outputs.py", "test_demo.py",
+    )),
+    ("intelligence", "Offline GraphQL and API schema intelligence", (
+        "test_graphql_intelligence.py", "test_schema_intelligence.py",
+    )),
+    ("auth-intelligence", "Offline authentication and authorization deep analysis", (
+        "test_authentication_intelligence.py", "test_authorization_intelligence.py",
+    )),
+    ("extensions", "Sandboxed plugin architecture, dashboard paging and local-only security controls", (
+        "test_plugin_architecture.py", "test_dashboard.py",
+    )),
+    ("ci-performance", "CI quality gates, provider artifacts, compatibility and workload scaling controls", (
+        "test_ci_cd_integration.py", "test_performance_scalability.py", "test_cli_performance.py",
+        "test_python_compatibility.py",
+    )),
+    ("security-hardening", "Credential redaction, bounded input, CI rendering, JWT and partial authorization review", (
+        "test_security_hardening.py",
+    )),
+)
 
 
 def main() -> int:
-    passed = failed = 0
-    for path in sorted(HERE.glob("test_*.py")):
-        spec = importlib.util.spec_from_file_location(path.stem, path)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[path.stem] = module  # dataclasses in a test module look their module up here
-        spec.loader.exec_module(module)
-        for name in sorted(dir(module)):
-            fn = getattr(module, name)
-            if not (name.startswith("test_") and callable(fn)):
-                continue
-            try:
-                fn()
-            except Exception:
-                failed += 1
-                print(f"FAIL  {path.name}::{name}")
-                traceback.print_exc()
-            else:
-                passed += 1
-                print(f"PASS  {path.name}::{name}")
-    print(f"\n{passed} passed, {failed} failed")
-    return 1 if failed else 0
+    parser = argparse.ArgumentParser(description="Run isolated API Sentinel pytest groups and the synthetic matrix.")
+    parser.add_argument("--group", choices=[item[0] for item in GROUPS],
+                        help="run one pytest group only (recommended on resource-constrained local environments)")
+    args = parser.parse_args()
+
+    if importlib.util.find_spec("pytest") is None:
+        print("pytest is required; install the project dev extra with: pip install -e '.[dev]'",
+              file=sys.stderr)
+        return 2
+
+    selected = [item for item in GROUPS if args.group is None or item[0] == args.group]
+    for index, (_slug, label, filenames) in enumerate(selected, 1):
+        print(f"\n[{index}/{len(selected)}] {label}", flush=True)
+        # Each test module gets its own interpreter. HTTP fixtures, subprocesses and
+        # process-wide monkeypatches therefore cannot leak across sibling test files.
+        for filename in filenames:
+            print(f"  - {filename}", flush=True)
+            proc = subprocess.run([sys.executable, "-m", "pytest", "-q", str(HERE / filename)], cwd=ROOT)
+            if proc.returncode:
+                print(f"Test file failed: {filename} in group {label} (exit {proc.returncode})",
+                      file=sys.stderr, flush=True)
+                return int(proc.returncode)
+
+    # A selected group is deliberately a single isolated unit-test run. Run the matrix separately,
+    # because it spins up local servers and nested CLI processes.
+    if args.group:
+        return 0
+
+    print("\nSynthetic authorization matrix", flush=True)
+    matrix_runner = HERE / "authz_matrix" / "run_matrix.py"
+    proc = subprocess.run([sys.executable, str(matrix_runner), "--write"], cwd=ROOT)
+    if proc.returncode:
+        print(f"Authorization matrix failed (exit {proc.returncode})", file=sys.stderr, flush=True)
+        return int(proc.returncode)
+
+    print("\nAll unit-test groups and the synthetic authorization matrix passed.", flush=True)
+    return 0
 
 
 if __name__ == "__main__":

@@ -23,6 +23,9 @@ BOB = {"name": "bob", "headers": {"Authorization": "Bearer bob-token"}, "owns": 
 
 
 def run_cli(argv):
+    # Loopback integration tests use a high explicit test rate; pacing itself is covered separately.
+    if "--rate-limit" not in argv:
+        argv = [*argv, "--rate-limit", "20"]
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = s.cli(argv)
@@ -35,7 +38,7 @@ def write_identities(folder):
     return str(path)
 
 
-def test_report_dir_writes_three_reports_under_one_name_per_run_and_never_overwrites():
+def test_report_dir_writes_four_reports_under_one_name_per_run_and_never_overwrites():
     with tempfile.TemporaryDirectory() as td, Fixture(OrdersApp({"GET": "allow"})) as fx:
         ids = write_identities(td)
         target = str(Path(td) / "reports")
@@ -47,10 +50,13 @@ def test_report_dir_writes_three_reports_under_one_name_per_run_and_never_overwr
         first = json.loads(jsons[0].read_text(encoding="utf-8"))
         html = next(p for p in files if p.suffix == ".html").read_text(encoding="utf-8")
         sarif = json.loads(next(p for p in files if p.suffix == ".sarif").read_text(encoding="utf-8"))
+        markdown = next(p for p in files if p.suffix == ".md").read_text(encoding="utf-8")
     assert codes == [s.EXIT_POLICY, s.EXIT_POLICY]
-    assert len(files) == 6 and len(jsons) == 2
+    assert len(files) == 8 and len(jsons) == 2
+    assert len([p for p in files if p.suffix == ".md"]) == 2
     assert len({p.stem for p in files}) == 2                       # two runs, two names, no overwrite
     assert first["summary"]["confirmed"] == 2 and "CONFIRMED" in html
+    assert "Executive summary" in markdown and "Severity basis" in markdown
     assert sarif["version"] == "2.1.0" and len(sarif["runs"][0]["results"]) == 2
 
 
@@ -60,7 +66,7 @@ def test_report_dir_cannot_be_combined_with_the_outputs_it_replaces_and_writes_n
         target = Path(td) / "reports"
         code, _, err = run_cli(["--yes-i-am-authorized", "--url", fx.base + "/orders/{id}", "--identities", ids,
                                 "--report-dir", str(target), "--output", str(Path(td) / "x.json")])
-    assert code == s.EXIT_CONFIG and "--report-dir writes all three" in err
+    assert code == s.EXIT_CONFIG and "--report-dir writes all four" in err
     assert not target.exists()
 
 

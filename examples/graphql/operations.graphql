@@ -1,0 +1,14 @@
+query UserDetails($id: ID!) {
+  user(id: $id) {
+    id
+    name
+    apiToken
+  }
+}
+
+mutation RenameUser($id: ID!, $name: String!) {
+  renameUser(id: $id, name: $name) {
+    id
+    name
+  }
+}

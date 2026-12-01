@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "principals": [
+    {
+      "name": "alice",
+      "roles": [
+        "user"
+      ]
+    },
+    {
+      "name": "bob",
+      "roles": [
+        "user"
+      ]
+    },
+    {
+      "name": "support",
+      "roles": [
+        "support"
+      ]
+    }
+  ],
+  "resources": [
+    {
+      "id": "order-1",
+      "owner": "alice",
+      "visibility": "private",
+      "shared_with": [
+        "bob"
+      ]
+    }
+  ],
+  "actions": [
+    "read",
+    "update",
+    "delete",
+    "export"
+  ],
+  "policy": {
+    "owner_actions": [
+      "read",
+      "update",
+      "delete",
+      "export"
+    ],
+    "public_actions": [
+      "read"
+    ],
+    "shared_actions": [
+      "read"
+    ],
+    "role_permissions": {
+      "support": [
+        "read",
+        "export"
+      ]
+    }
+  },
+  "observations": [
+    {
+      "principal": "bob",
+      "resource": "order-1",
+      "action": "read",
+      "outcome": "allow"
+    },
+    {
+      "principal": "bob",
+      "resource": "order-1",
+      "action": "delete",
+      "outcome": "deny"
+    },
+    {
+      "principal": "support",
+      "resource": "order-1",
+      "action": "export",
+      "outcome": "allow"
+    }
+  ]
+}

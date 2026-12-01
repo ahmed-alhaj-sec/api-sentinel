@@ -85,6 +85,9 @@ def pairs(findings):
 
 
 def run_cli(argv):
+    # Loopback integration tests use a high explicit test rate; pacing itself is covered separately.
+    if "--rate-limit" not in argv:
+        argv = [*argv, "--rate-limit", "20"]
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = s.cli(argv)

@@ -104,12 +104,13 @@ def test_no_residue_left_on_targets():
 
 
 def test_cli_exit_codes_map_to_the_outcomes_they_must_produce():
-    s18, s19, s20 = (_by_id(c).cli for c in ("S18-cli-no-owns", "S19-cli-setup-fails", "S20-cli-connection-reset"))
+    s18, s19, s20 = (_by_id(c).cli for c in ("S18-cli-no-owns", "S19-cli-location-supported", "S20-cli-connection-reset"))
     assert s18["returncode"] == 2 and not s18["report_written"] and not s18["crashed"]        # refused: missing input
-    assert s19["returncode"] == 3 and s19["report_written"] and s19["report_findings"] >= 1   # setup failed
+    assert s19["returncode"] == 1 and s19["report_written"] and s19["report_findings"] >= 1   # confirmed authorization finding
     assert s20["returncode"] == 4 and not s20["report_written"] and not s20["crashed"]        # transport failure
-    for cid in ("S18-cli-no-owns", "S19-cli-setup-fails", "S20-cli-connection-reset"):
-        assert all(t.outcome == "NEEDS_INPUT" for t in _by_id(cid).rows), cid
+    assert all(t.outcome == "NEEDS_INPUT" for t in _by_id("S18-cli-no-owns").rows)
+    assert all(t.outcome == "TP" for t in _by_id("S19-cli-location-supported").rows)
+    assert all(t.outcome == "NEEDS_INPUT" for t in _by_id("S20-cli-connection-reset").rows)
 
 
 def test_secure_profile_is_not_flagged_and_its_evidence_is_not_misstated():

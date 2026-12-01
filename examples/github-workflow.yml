@@ -4,14 +4,13 @@
 # Tokens come from repository secrets and are written to identities.json at run time. identities.json is in .gitignore.
 #
 # Status: the composite action's script was executed locally with the environment GitHub passes, and this file was
-# checked for YAML validity. The workflow has not been run on a GitHub-hosted runner. Validate it in your own
-# repository before relying on it.
+# checked for YAML validity. This secret-bearing workflow intentionally runs only on manual dispatch: do not add
+# pull_request unless the job is redesigned so untrusted PR code cannot access credentials. Validate in your own repo.
 
 name: API Sentinel
 
 on:
   workflow_dispatch:
-  pull_request:
 
 permissions:
   contents: read
