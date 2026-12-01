@@ -40,33 +40,47 @@ def demo_server(secure: bool):
     env.pop("SECURE", None)
     if secure:
         env["SECURE"] = "1"
-    proc = subprocess.Popen([sys.executable, str(DEMO)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    proc = subprocess.Popen(
+        [sys.executable, str(DEMO)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     base = f"http://127.0.0.1:{port}"
+
     try:
-        deadline = time.time() + 15
+        deadline = time.monotonic() + 30
+        request = urllib.request.Request(
+            base + "/orders/1001",
+            headers={"Authorization": "Bearer alice-token"},
+        )
+
         while True:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"demo server exited before becoming ready (exit code {proc.returncode})"
+                )
+
             try:
-                req = urllib.request.Request(base + "/orders/1001", headers={"Authorization": "Bearer alice-token"})
-                with urllib.request.urlopen(req, timeout=2):
+                with urllib.request.urlopen(request, timeout=1):
                     break
-            except Exception:  # noqa: BLE001 - 4xx is fine, the server is up
-                try:
-                    req = urllib.request.Request(base + "/orders/1001", headers={"Authorization": "Bearer alice-token"})
-                    urllib.request.urlopen(req, timeout=2)
-                except urllib.error.HTTPError:
-                    break
-                except Exception:  # noqa: BLE001
-                    if time.time() > deadline:
-                        raise RuntimeError("demo server did not start")
-                    time.sleep(0.2)
-                    continue
+            except urllib.error.HTTPError:
+                break
+            except (urllib.error.URLError, TimeoutError, OSError):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("demo server did not start within 30 seconds")
+                time.sleep(0.2)
+
         yield base
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 def _cli(argv):

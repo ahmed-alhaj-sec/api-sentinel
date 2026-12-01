@@ -379,6 +379,10 @@ def test_timeout_termination_kills_sandbox_process_group():
 class _SandboxTestDistribution:
     def __init__(self, root: Path):
         self.root = root
+        self.metadata = {"Name": "sandbox-probe"}
+        self.version = "1.0"
+        self.files = [Path("probe.py")]
+        self.requires = []
 
     def locate_file(self, path):
         return self.root / str(path)
