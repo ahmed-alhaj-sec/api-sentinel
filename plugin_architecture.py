@@ -462,14 +462,12 @@ class PluginManager:
         def normalized(value: str) -> str:
             return re.sub(r"[-_.]+", "-", value).lower()
 
-        available: dict[str, Any] = {}
+        available: dict[str, list[Any]] = {}
         for dist in metadata.distributions():
             dist_name = dist.metadata.get("Name")
             if isinstance(dist_name, str) and dist_name:
                 key = normalized(dist_name)
-                if key in available:
-                    raise PluginError("ambiguous installed distribution metadata; refusing plugin staging")
-                available[key] = dist
+                available.setdefault(key, []).append(dist)
 
         queue = [selected]
         staged_names: set[str] = set()
@@ -488,6 +486,10 @@ class PluginManager:
             if dist_key in staged_names:
                 continue
             staged_names.add(dist_key)
+
+            matches = available.get(dist_key, [])
+            if len(matches) > 1:
+                raise PluginError("ambiguous installed distribution metadata; refusing plugin staging")
 
             files = dist.files
             if files is None:
@@ -529,9 +531,12 @@ class PluginManager:
                         continue
                 except Exception:
                     raise PluginError(f"distribution {dist_name!r} has invalid dependency metadata") from None
-                dependency = available.get(normalized(requirement.name))
-                if dependency is None:
+                matches = available.get(normalized(requirement.name), [])
+                if not matches:
                     raise PluginError(f"required plugin dependency {requirement.name!r} is not installed")
+                if len(matches) > 1:
+                    raise PluginError("ambiguous installed distribution metadata; refusing plugin staging")
+                dependency = matches[0]
                 installed_version = dependency.version
                 try:
                     if requirement.specifier and not requirement.specifier.contains(Version(installed_version), prereleases=True):

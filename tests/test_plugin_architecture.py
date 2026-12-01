@@ -561,7 +561,12 @@ def test_plugin_distribution_staging_copies_only_plugin_and_declared_dependencie
     ], ["helper-lib>=1.0"])
     class Entry:
         dist = plugin
-    monkeypatch.setattr("importlib.metadata.distributions", lambda: [plugin, dependency])
+    unrelated_a = FakeDistribution(plugin_root, "unrelated-extra", "1.0", [])
+    unrelated_b = FakeDistribution(plugin_root, "unrelated_extra", "2.0", [])
+    monkeypatch.setattr(
+        "importlib.metadata.distributions",
+        lambda: [plugin, dependency, unrelated_a, unrelated_b],
+    )
 
     destination = tmp_path / "staged-plugin"
     staged = PluginManager._stage_plugin_distribution(Entry(), destination)
@@ -569,6 +574,39 @@ def test_plugin_distribution_staging_copies_only_plugin_and_declared_dependencie
     assert (staged / "helper_lib.py").is_file()
     assert (staged / "sample_plugin-1.0.dist-info" / "METADATA").is_file()
     assert not (staged / "unrelated_secret_package.py").exists()
+
+def test_plugin_distribution_staging_rejects_duplicate_required_dependency(tmp_path, monkeypatch):
+    class FakeDistribution:
+        def __init__(self, root, name, files, requires=()):
+            self.root = Path(root)
+            self.metadata = {"Name": name}
+            self.version = "2.0"
+            self.files = [Path(item) for item in files]
+            self.requires = list(requires)
+
+        def locate_file(self, item):
+            return self.root / str(item)
+
+    root = tmp_path / "site-packages"
+    root.mkdir()
+    (root / "plugin.py").write_text("VALUE = 1\\n", encoding="utf-8")
+    (root / "helper.py").write_text("VALUE = 2\\n", encoding="utf-8")
+
+    plugin = FakeDistribution(root, "sample-plugin", ["plugin.py"], ["helper-lib>=1.0"])
+    dependency = FakeDistribution(root, "helper-lib", ["helper.py"])
+    duplicate = FakeDistribution(root, "helper_lib", [])
+
+    class Entry:
+        dist = plugin
+
+    monkeypatch.setattr(
+        "importlib.metadata.distributions",
+        lambda: [plugin, dependency, duplicate],
+    )
+
+    with pytest.raises(PluginError, match="ambiguous installed distribution metadata"):
+        PluginManager._stage_plugin_distribution(Entry(), tmp_path / "stage")
+
 
 def test_plugin_distribution_staging_rejects_unsafe_paths(tmp_path, monkeypatch):
     class FakeDistribution:
