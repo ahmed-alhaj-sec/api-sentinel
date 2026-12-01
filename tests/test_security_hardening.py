@@ -74,7 +74,9 @@ def _b64url(raw: bytes) -> str:
 
 @pytest.mark.parametrize("numeric", ["NaN", "Infinity", "-Infinity"])
 def test_jwt_exp_rejects_non_finite_numeric_dates(numeric):
-    token = f"{_b64url(b'{\"alg\":\"HS256\"}')}.{_b64url(('{' + chr(34) + 'exp' + chr(34) + ':' + numeric + '}').encode())}.sig"
+    header = _b64url(b'{"alg":"HS256"}')
+    payload = _b64url(('{"exp":' + numeric + '}').encode())
+    token = f"{header}.{payload}.sig"
     findings = []
     metadata = authentication._jwt_metadata("Bearer " + token, findings)
     assert metadata is not None
