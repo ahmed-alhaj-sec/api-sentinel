@@ -784,11 +784,11 @@
   "score": 0.0
  },
  "S14-admin-secure|alice>admin|GET": {
-  "state": "FINDING",
-  "outcome": "UNDECIDABLE_FLAGGED",
-  "confidence": "high",
-  "severity": "high",
-  "score": 90.0
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
  },
  "S14-admin-secure|alice>bob|GET": {
   "state": "NO_FINDING",
@@ -798,11 +798,11 @@
   "score": 0.0
  },
  "S14-admin-secure|bob>admin|GET": {
-  "state": "FINDING",
-  "outcome": "UNDECIDABLE_FLAGGED",
-  "confidence": "high",
-  "severity": "high",
-  "score": 90.0
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
  },
  "S14-admin-secure|bob>alice|GET": {
   "state": "NO_FINDING",
@@ -812,11 +812,11 @@
   "score": 0.0
  },
  "S14-admin-vuln|alice>admin|GET": {
-  "state": "FINDING",
-  "outcome": "UNDECIDABLE_FLAGGED",
-  "confidence": "high",
-  "severity": "high",
-  "score": 90.0
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
  },
  "S14-admin-vuln|alice>bob|GET": {
   "state": "FINDING",
@@ -826,11 +826,11 @@
   "score": 90.0
  },
  "S14-admin-vuln|bob>admin|GET": {
-  "state": "FINDING",
-  "outcome": "UNDECIDABLE_FLAGGED",
-  "confidence": "high",
-  "severity": "high",
-  "score": 90.0
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
  },
  "S14-admin-vuln|bob>alice|GET": {
   "state": "FINDING",
@@ -840,11 +840,11 @@
   "score": 90.0
  },
  "S15-share-secure|alice>bob|GET": {
-  "state": "FINDING",
-  "outcome": "UNDECIDABLE_FLAGGED",
-  "confidence": "high",
-  "severity": "high",
-  "score": 90.0
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
  },
  "S15-share-secure|alice>carol|GET": {
   "state": "NO_FINDING",
@@ -882,11 +882,11 @@
   "score": 0.0
  },
  "S15-share-vuln|alice>bob|GET": {
-  "state": "FINDING",
-  "outcome": "UNDECIDABLE_FLAGGED",
-  "confidence": "high",
-  "severity": "high",
-  "score": 90.0
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
  },
  "S15-share-vuln|alice>carol|GET": {
   "state": "FINDING",
@@ -924,32 +924,32 @@
   "score": 90.0
  },
  "S16-public|alice>bob|GET": {
-  "state": "FINDING",
-  "outcome": "UNDECIDABLE_FLAGGED",
-  "confidence": "high",
-  "severity": "high",
-  "score": 90.0
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
  },
  "S16-public|alice>carol|GET": {
-  "state": "FINDING",
-  "outcome": "UNDECIDABLE_FLAGGED",
-  "confidence": "high",
-  "severity": "high",
-  "score": 90.0
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
  },
  "S16-public|bob>alice|GET": {
-  "state": "FINDING",
-  "outcome": "UNDECIDABLE_FLAGGED",
-  "confidence": "high",
-  "severity": "high",
-  "score": 90.0
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
  },
  "S16-public|bob>carol|GET": {
-  "state": "FINDING",
-  "outcome": "UNDECIDABLE_FLAGGED",
-  "confidence": "high",
-  "severity": "high",
-  "score": 90.0
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
  },
  "S16-public|carol>alice|GET": {
   "state": "NO_FINDING",
@@ -973,18 +973,18 @@
   "score": 0.0
  },
  "S17-same-principal|alice-mobile>alice-web|GET": {
-  "state": "FINDING",
-  "outcome": "UNDECIDABLE_FLAGGED",
-  "confidence": "high",
-  "severity": "high",
-  "score": 90.0
+  "state": "REFUSED",
+  "outcome": "NEEDS_INPUT",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
  },
  "S17-same-principal|alice-web>alice-mobile|GET": {
-  "state": "FINDING",
-  "outcome": "UNDECIDABLE_FLAGGED",
-  "confidence": "high",
-  "severity": "high",
-  "score": 90.0
+  "state": "REFUSED",
+  "outcome": "NEEDS_INPUT",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
  },
  "S18-cli-no-owns|alice>bob|GET": {
   "state": "REFUSED",
@@ -1300,5 +1300,89 @@
   "confidence": "",
   "severity": "",
   "score": 0.0
+ },
+ "S28-tenant-secure|alice>bob|GET": {
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
+ },
+ "S28-tenant-secure|alice>carol|GET": {
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
+ },
+ "S28-tenant-secure|bob>alice|GET": {
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
+ },
+ "S28-tenant-secure|bob>carol|GET": {
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
+ },
+ "S28-tenant-secure|carol>alice|GET": {
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
+ },
+ "S28-tenant-secure|carol>bob|GET": {
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
+ },
+ "S28-tenant-vuln|alice>bob|GET": {
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
+ },
+ "S28-tenant-vuln|alice>carol|GET": {
+  "state": "FINDING",
+  "outcome": "TP",
+  "confidence": "high",
+  "severity": "high",
+  "score": 90.0
+ },
+ "S28-tenant-vuln|bob>alice|GET": {
+  "state": "NO_FINDING",
+  "outcome": "TN",
+  "confidence": "",
+  "severity": "",
+  "score": 0.0
+ },
+ "S28-tenant-vuln|bob>carol|GET": {
+  "state": "FINDING",
+  "outcome": "TP",
+  "confidence": "high",
+  "severity": "high",
+  "score": 90.0
+ },
+ "S28-tenant-vuln|carol>alice|GET": {
+  "state": "FINDING",
+  "outcome": "TP",
+  "confidence": "high",
+  "severity": "high",
+  "score": 90.0
+ },
+ "S28-tenant-vuln|carol>bob|GET": {
+  "state": "FINDING",
+  "outcome": "TP",
+  "confidence": "high",
+  "severity": "high",
+  "score": 90.0
  }
 }

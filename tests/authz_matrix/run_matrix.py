@@ -156,8 +156,13 @@ def main(argv):
         bad.append(("matrix", "target residue", tot["residue_left_on_target"]))
     if c.get("FP", 0) or c.get("FN", 0) or c.get("ERROR", 0):
         bad.append(("matrix", "unexpected FP/FN/ERROR", {k: c.get(k, 0) for k in ("FP", "FN", "ERROR")}))
-    if tot["scenarios"] != 27 or tot["cases"] != 67 or tot["accesses"] != 186:
+    if tot["scenarios"] != 28 or tot["cases"] != 69 or tot["accesses"] != 198:
         bad.append(("matrix", "corpus size changed", {k: tot[k] for k in ("scenarios", "cases", "accesses")}))
+    required_scenarios = {"S21", "S22", "S23", "S24", "S25", "S26", "S28"}
+    present_scenarios = {case.scenario for case in scenarios.CASES}
+    missing_scenarios = sorted(required_scenarios - present_scenarios)
+    if missing_scenarios:
+        bad.append(("matrix", "migrated scenarios missing", missing_scenarios))
     for result in results:
         for row in result.rows:
             if row.label in (harness.POLICY, harness.INDET):

@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "policy": {
+    "allowed_origins": [
+      "https://app.example.test"
+    ],
+    "require_origin": true,
+    "require_auth_header": true,
+    "allowed_subprotocols": [
+      "graphql-transport-ws"
+    ],
+    "max_message_bytes": 1048576,
+    "event_roles": {
+      "private.profile.read": [
+        "admin",
+        "support"
+      ]
+    }
+  }
+}

@@ -277,6 +277,112 @@ def _cookie_parts(raw: str) -> tuple[str, set[str], dict[str, str]]:
     return name or "unknown-cookie", flags, attrs
 
 
+def _cors_tokens(value: str) -> set[str]:
+    """Return bounded-by-input, normalized comma/newline-delimited HTTP tokens."""
+    return {item.strip().lower() for item in re.split(r"[,\n]", value) if item.strip()}
+
+
+def _analyze_cors(request_headers: dict[str, str], response_headers: dict[str, str],
+                  request_method: str, findings: list[dict[str, Any]]) -> dict[str, Any]:
+    """Review one saved CORS observation without treating it as proof of exposure."""
+    origin = request_headers.get("origin", "").strip()
+    allow_origin = response_headers.get("access-control-allow-origin", "").strip()
+    # Fetch's credential flag is the literal lowercase token "true".
+    credentials_raw = response_headers.get("access-control-allow-credentials", "").strip()
+    credentials_allowed = credentials_raw == "true"
+    vary_tokens = _cors_tokens(response_headers.get("vary", ""))
+    vary_origin = "*" in vary_tokens or "origin" in vary_tokens
+
+    if credentials_raw and credentials_raw != "true":
+        _finding(findings, "info", "cors-invalid-allow-credentials-value",
+                 "/response/headers/access-control-allow-credentials",
+                 "Access-Control-Allow-Credentials is present but is not the required literal value 'true'.",
+                 "Use the exact value 'true' when credentialed cross-origin access is intentionally supported; otherwise omit the header.")
+
+    allow_origin_kind = "absent"
+    origin_allowed: bool | None = None if not origin else False
+    if allow_origin:
+        if "," in allow_origin or "\n" in allow_origin:
+            allow_origin_kind = "multiple-values"
+            _finding(findings, "warning", "cors-multiple-allow-origins",
+                     "/response/headers/access-control-allow-origin",
+                     "Access-Control-Allow-Origin contains multiple values; browsers expect one serialized origin or a wildcard.",
+                     "Return exactly one allowed origin value, or '*' only when credentialed access is not required.")
+        elif allow_origin == "*":
+            allow_origin_kind = "wildcard"
+            origin_allowed = (None if (not origin or credentials_allowed) else True)
+            if credentials_allowed:
+                _finding(findings, "warning", "cors-wildcard-with-credentials",
+                         "/response/headers/access-control-allow-origin",
+                         "A wildcard allowed origin is combined with credential support; browsers reject this combination for credentialed CORS responses, so this is not proof of credentialed data exposure.",
+                         "For credentialed cross-origin access, return an explicitly approved origin and the exact Access-Control-Allow-Credentials value 'true'.")
+        elif allow_origin == "null":
+            allow_origin_kind = "null"
+            origin_allowed = (None if not origin else origin == "null")
+            if origin == "null":
+                _finding(findings, "warning", "cors-null-origin-allowed",
+                         "/response/headers/access-control-allow-origin",
+                         "The captured response allows the opaque 'null' origin; review whether sandboxed or local-file contexts should receive this access.",
+                         "Avoid allowing the 'null' origin unless the use case is explicit and separately constrained.")
+        elif origin and allow_origin == origin:
+            allow_origin_kind = "exact-match"
+            origin_allowed = True
+            if not vary_origin:
+                _finding(findings, "info", "cors-origin-match-without-vary",
+                         "/response/headers/vary",
+                         "The response allows the captured request origin but does not declare Vary: Origin; a single observation cannot determine whether the origin policy is dynamic.",
+                         "When the allowed-origin response varies by request Origin, include Vary: Origin to prevent shared-cache confusion.")
+        else:
+            allow_origin_kind = "different-origin" if origin else "specific-origin"
+            origin_allowed = False if origin else None
+
+    request_method = request_method.strip().upper()
+    requested_method = request_headers.get("access-control-request-method", "").strip().upper()
+    preflight = request_method == "OPTIONS" and bool(requested_method)
+    requested_method_allowed: bool | None = None
+    requested_headers = _cors_tokens(request_headers.get("access-control-request-headers", ""))
+    unapproved_headers = 0
+
+    if preflight:
+        allowed_methods = {item.upper() for item in _cors_tokens(
+            response_headers.get("access-control-allow-methods", ""))}
+        requested_method_allowed = (
+            requested_method in allowed_methods
+            or ("*" in allowed_methods and not credentials_allowed)
+        )
+        if not requested_method_allowed:
+            _finding(findings, "info", "cors-preflight-method-not-allowed",
+                     "/response/headers/access-control-allow-methods",
+                     "The preflight response does not explicitly allow the requested method under the observed credential policy.",
+                     "Add the required method to Access-Control-Allow-Methods only when the cross-origin operation is intended.")
+
+        allowed_headers = _cors_tokens(response_headers.get("access-control-allow-headers", ""))
+        for header_name in requested_headers:
+            explicitly_allowed = header_name in allowed_headers
+            wildcard_allowed = ("*" in allowed_headers and not credentials_allowed
+                                and header_name != "authorization")
+            if not (explicitly_allowed or wildcard_allowed):
+                unapproved_headers += 1
+        if unapproved_headers:
+            _finding(findings, "info", "cors-preflight-headers-not-allowed",
+                     "/response/headers/access-control-allow-headers",
+                     f"The preflight response does not allow {unapproved_headers} of the requested header name(s).",
+                     "Allow only the required request headers; list Authorization explicitly when it is needed.")
+
+    return {
+        "request_origin_present": bool(origin),
+        "allow_origin_present": bool(allow_origin),
+        "allow_origin_kind": allow_origin_kind,
+        "origin_allowed_for_request": origin_allowed,
+        "credentials_allowed": credentials_allowed,
+        "preflight": preflight,
+        "requested_method_allowed": requested_method_allowed,
+        "requested_headers_count": len(requested_headers) if preflight else 0,
+        "unapproved_requested_headers_count": unapproved_headers,
+        "vary_origin": vary_origin,
+    }
+
+
 def _valid_numeric_date(value: Any) -> bool:
     """Accept finite JSON numeric timestamps; booleans and NaN/Infinity are not NumericDate values."""
     if type(value) is int:
@@ -366,7 +472,11 @@ def _analyze_observation(doc: dict[str, Any]) -> dict[str, Any]:
     url = request.get("url", doc.get("url", ""))
     if not isinstance(url, str):
         raise ValueError("request.url must be a string")
+    request_method = request.get("method", doc.get("method", ""))
+    if not isinstance(request_method, str):
+        raise ValueError("request.method must be a string when supplied")
     findings: list[dict[str, Any]] = []
+    cors_summary = _analyze_cors(req_headers, res_headers, request_method, findings)
     auth_value = req_headers.get("authorization", "").strip()
     observed_scheme = auth_value.split(None, 1)[0].lower() if auth_value else ""
     known_schemes = {"bearer", "basic", "digest", "negotiate", "signature", "dpop", "hawk"}
@@ -443,7 +553,8 @@ def _analyze_observation(doc: dict[str, Any]) -> dict[str, Any]:
         "tool": "api-sentinel-authentication-intelligence", "version": "0.24.0", "mode": "http-observation",
         "summary": {"authorization_scheme": auth_scheme or None, "jwt_metadata": jwt_metadata,
                     "authentication_cookie_count": auth_cookie_count,
-                    "credential_like_query_names": len(sensitive_query_names), "findings": len(findings),
+                    "credential_like_query_names": len(sensitive_query_names), "cors": cors_summary,
+                    "findings": len(findings),
                     "by_severity": {level: sum(1 for f in findings if f["severity"] == level)
                                     for level in ("error", "warning", "info")}},
         "findings": findings,
@@ -451,6 +562,7 @@ def _analyze_observation(doc: dict[str, Any]) -> dict[str, Any]:
                       "query_parameter_values_included": False},
         "limitations": ["A single saved HTTP observation cannot establish a complete authentication weakness.",
                         "Cookie names are used only to identify likely session/authentication cookies.",
+                        "CORS results describe one saved request/response pair; they cannot prove arbitrary-origin reflection, the complete allowlist, browser behavior, or data exposure.",
                         "JWT parsing checks only bounded header/claim metadata; it never verifies the signature, acceptance, expiry state, or authorization and never exposes claims or token values."],
     }
 

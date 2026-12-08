@@ -99,3 +99,71 @@ def test_calibration_is_idempotent_for_a_report_finding():
     snapshot = (once.severity, once.confidence, once.score, dict(once.details or {}))
     twice = s._calibrate_finding(once)
     assert (twice.severity, twice.confidence, twice.score, twice.details) == snapshot
+
+
+def test_bola_check_name_does_not_promote_unresolved_status_to_confirmed():
+    for status in ("needs_manual_confirmation", "needs_input"):
+        finding = make_finding()
+        finding.status = status
+        report = make_report(finding)
+        item = report["findings"][0]
+        assert item["category"] == "undetermined"
+        assert report["summary"]["confirmed"] == 0
+        assert report["summary"]["undetermined"] == 1
+        sealed = s.seal_report(report)
+        assert s.validate_report_data(sealed)["valid"]
+        assert s.render_sarif(report, "identities.json")["runs"][0]["results"] == []
+
+
+def test_nonreproduced_second_pass_cannot_remain_confirmed_in_a_report():
+    for outcome in ("not_reproduced", "not_rechecked", "second_pass_only"):
+        raw = make_finding(recheck=outcome)
+        raw.details["calibration"] = {"model": s._CALIBRATION_VERSION, "confidence_basis": "stale prior assessment"}
+        report = make_report(raw)
+        item = report["findings"][0]
+        assert item["check"] == "authorization-undetermined"
+        assert item["status"] == "needs_input"
+        assert item["category"] == "undetermined"
+        assert item["severity"] == "info"
+        assert item["confidence"] == "low"
+        assert item["score"] == 0.0
+        assert item["details"]["original_check"] == "authorization-boundary"
+        assert item["details"]["confirmation_downgrade"]["recheck"] == outcome
+        assert "calibration" not in item["details"]
+        assert report["summary"]["confirmed"] == 0
+        assert raw.check == "authorization-boundary" and raw.status == "confirmed"
+
+
+
+def test_invalid_recheck_cannot_bypass_calibration_idempotency_shortcut():
+    finding = make_finding(recheck="verified-by-untrusted-input")
+    finding.details["calibration"] = {"model": s._CALIBRATION_VERSION,
+                                      "confidence_basis": "stale prior assessment"}
+
+    report = make_report(finding)
+    item = report["findings"][0]
+
+    assert item["check"] == "authorization-undetermined"
+    assert item["status"] == "needs_input"
+    assert item["category"] == "undetermined"
+    assert item["severity"] == "info"
+    assert item["confidence"] == "low"
+    assert item["score"] == 0.0
+    assert item["details"]["confirmation_downgrade"]["recheck"] == "invalid"
+    assert "calibration" not in item["details"]
+
+
+def test_non_string_recheck_is_downgraded_instead_of_trusted():
+    finding = make_finding(recheck={"outcome": "reproduced"})
+    report = make_report(finding)
+    item = report["findings"][0]
+
+    assert item["category"] == "undetermined"
+    assert item["confidence"] == "low"
+    assert item["details"]["confirmation_downgrade"]["recheck"] == "invalid"
+
+
+def test_report_dict_category_uses_the_same_explicit_confirmation_gate():
+    base = {"check": "authorization-boundary", "status": "needs_manual_confirmation"}
+    assert s._report_category(base) == "undetermined"
+    assert s._report_category({**base, "status": "confirmed"}) == "confirmed"

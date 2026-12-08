@@ -564,6 +564,8 @@ def test_plugin_distribution_staging_copies_only_plugin_and_declared_dependencie
         "sample_plugin.py", "sample_plugin-1.0.dist-info/METADATA"
     ], ["helper-lib>=1.0"])
     class Entry:
+        module = "sample_plugin"
+        attr = "Plugin"
         dist = plugin
     unrelated_a = FakeDistribution(plugin_root, "unrelated-extra", "1.0", [])
     unrelated_b = FakeDistribution(plugin_root, "unrelated_extra", "2.0", [])
@@ -601,6 +603,8 @@ def test_plugin_distribution_staging_rejects_duplicate_required_dependency(tmp_p
     duplicate = FakeDistribution(root, "helper_lib", [])
 
     class Entry:
+        module = "plugin"
+        attr = "Plugin"
         dist = plugin
 
     monkeypatch.setattr(
@@ -625,6 +629,8 @@ def test_plugin_distribution_staging_rejects_unsafe_paths(tmp_path, monkeypatch)
     root = tmp_path / "site-packages"
     root.mkdir()
     class Entry:
+        module = "outside"
+        attr = "Plugin"
         dist = FakeDistribution(root)
     monkeypatch.setattr("importlib.metadata.distributions", lambda: [Entry.dist])
     with pytest.raises(PluginError, match="unsafe file path"):
@@ -645,6 +651,8 @@ def test_plugin_distribution_staging_rejects_missing_dependencies(tmp_path, monk
     root = tmp_path / "site-packages"
     root.mkdir()
     class Entry:
+        module = "plugin"
+        attr = "Plugin"
         dist = FakeDistribution(root)
     monkeypatch.setattr("importlib.metadata.distributions", lambda: [Entry.dist])
     with pytest.raises(PluginError, match="not installed"):
@@ -684,6 +692,62 @@ def test_bubblewrap_mounts_the_explicit_plugin_distribution_read_only(tmp_path):
                for index in range(len(command) - 2))
 
 
+
+def test_macos_worker_receives_staged_plugin_distribution(tmp_path):
+    manager = PluginManager()
+    source_root = tmp_path / "installed-plugin"
+    staged_root = tmp_path / "private-stage"
+    api_root = tmp_path / "api"
+    work_dir = tmp_path / "work"
+    for directory in (source_root, staged_root, api_root, work_dir):
+        directory.mkdir()
+    command = manager._macos_command(
+        "/usr/bin/sandbox-exec", "sample-plugin", _SandboxTestEntryPoint(source_root),
+        work_dir, api_root, staged_root,
+    )
+    # Worker argv: name, API root, output fd, plugin root, module, attribute.
+    assert command[-3] == str(staged_root.resolve())
+    assert command[-3] != str(source_root.resolve())
+
+
+def test_external_plugin_workspace_is_removed_after_worker_failure(tmp_path, monkeypatch):
+    import plugin_architecture as plugin_module
+
+    class Entry:
+        name = "external-test"
+        module = "external_mod"
+        attr = "Plugin"
+        dist = None
+
+    manager = PluginManager()
+    monkeypatch.setattr(manager, "_sandbox_backend", lambda: ("seatbelt", "sandbox-exec"))
+
+    def stage(_entry, destination):
+        destination.mkdir(mode=0o700, parents=True)
+        (destination / "staged.marker").write_text("private", encoding="utf-8")
+        return destination
+
+    monkeypatch.setattr(manager, "_stage_plugin_distribution", stage)
+    monkeypatch.setattr(
+        manager, "_macos_command",
+        lambda *args, **kwargs: [sys.executable, "-c", "raise SystemExit(7)"],
+    )
+
+    real_temp_directory = plugin_module.tempfile.TemporaryDirectory
+    created_paths = []
+
+    def tracked_temp_directory(*args, **kwargs):
+        context = real_temp_directory(*args, **kwargs)
+        created_paths.append(Path(context.name))
+        return context
+
+    monkeypatch.setattr(plugin_module.tempfile, "TemporaryDirectory", tracked_temp_directory)
+    with pytest.raises(PluginError, match="failed inside"):
+        manager._run_external_sandboxed("external-test", {"safe": True}, Entry())
+
+    assert len(created_paths) == 1
+    assert not created_paths[0].exists()
+
 def test_prepare_sandbox_child_pins_result_descriptor_at_fd_three(monkeypatch):
     import os
     calls = []
@@ -692,3 +756,69 @@ def test_prepare_sandbox_child_pins_result_descriptor_at_fd_three(monkeypatch):
     monkeypatch.setattr(PluginManager, "_apply_resource_limits", staticmethod(lambda: calls.append(("limits",))))
     PluginManager._prepare_sandbox_child(19)
     assert calls == [(19, 3, True), ("close", 19), ("limits",)]
+
+
+def test_plugin_staging_requires_entry_point_module_to_belong_to_selected_distribution(tmp_path):
+    root = tmp_path / "plugin-dist"
+    root.mkdir()
+    (root / "other.py").write_text("VALUE = 'not the entry point'\\n", encoding="utf-8")
+    entry = _SandboxTestEntryPoint(root)
+    entry.module = "os"
+    entry.dist.files = [Path("other.py")]
+    with pytest.raises(PluginError, match="not owned by the selected distribution"):
+        PluginManager._stage_plugin_distribution(entry, tmp_path / "stage")
+
+
+def test_plugin_staging_accepts_owned_nested_entry_point_module(tmp_path):
+    root = tmp_path / "plugin-dist"
+    root.mkdir()
+    package = root / "sample_package"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "plugin.py").write_text("class Plugin: pass\\n", encoding="utf-8")
+
+    class Dist(_SandboxTestDistribution):
+        def __init__(self, path):
+            super().__init__(path)
+            self.files = [Path("sample_package/__init__.py"), Path("sample_package/plugin.py")]
+
+    class Entry(_SandboxTestEntryPoint):
+        module = "sample_package.plugin"
+
+        def __init__(self, path):
+            self.dist = Dist(path)
+
+    stage = PluginManager._stage_plugin_distribution(Entry(root), tmp_path / "stage")
+    assert (stage / "sample_package" / "plugin.py").is_file()
+
+
+def test_plugin_cli_output_is_valid_redacted_json_and_preserves_aggregate_labels(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "input.json"
+    source.write_text("{}", encoding="utf-8")
+    output = tmp_path / "plugin-output.json"
+
+    plugin_result = {
+        "plugin": {"name": "report-overview", "version": "1.0.0", "api_version": "1.0",
+                   "description": "overview"},
+        "result": {
+            "finding_categories": {"authorization": 2, "token": 1},
+            "access_token": "must-not-be-exported",
+            "message": "token=must-not-be-exported",
+        },
+    }
+    monkeypatch.setattr(PluginManager, "run", lambda self, name, payload, **kwargs: plugin_result)
+
+    code = sentinel.cli(["--plugin-run", "report-overview", "--plugin-input", str(source),
+                         "--plugin-output", str(output)])
+    assert code == sentinel.EXIT_OK
+    captured = capsys.readouterr()
+
+    exported = json.loads(output.read_text(encoding="utf-8"))
+    assert exported["result"]["finding_categories"] == {"authorization": 2, "token": 1}
+    assert exported["result"]["access_token"] == "[REDACTED]"
+    assert "must-not-be-exported" not in output.read_text(encoding="utf-8")
+
+    # Console JSON is written through the structured-redaction path too; harmless
+    # aggregate labels remain visible rather than being corrupted by text regexes.
+    assert '"authorization": 2' in captured.out
+    assert "must-not-be-exported" not in captured.out

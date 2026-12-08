@@ -1,9 +1,39 @@
+# Python bytecode and test/build artifacts
 __pycache__/
-.pytest_cache/
 *.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
 build/
 dist/
-*.egg-info/
-tests/authz_matrix/results.csv
-api-sentinel-performance.json
-gl-code-quality-report.json
+
+# Local virtual environments
+.venv/
+venv/
+.env-venv/
+
+# Local credentials and environment files (synthetic examples remain tracked)
+.env
+.env.*
+!.env.example
+/identities.json
+/identities.local.json
+/authorization-matrix.local.json
+/authorization-policy.local.json
+/workflow-identities.local.json
+/http-observation.local.json
+
+# Generated scan/report output
+/api-sentinel-report.json
+/api-sentinel-report.html
+/api-sentinel-report.sarif
+/api-sentinel-report.md
+/sentinel-reports/
+/reports/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

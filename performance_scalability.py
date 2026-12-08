@@ -16,12 +16,26 @@ def estimate_matrix_work(identities: Iterable[Any]) -> dict[str, int]:
     Resource identifiers are deduplicated per owner, matching the matrix runner's intended work unit.
     The estimate is a lower-bound comparison count: URL variants and second-pass rechecks can add requests.
     """
-    rows = list(identities)
-    identity_count = len(rows)
+    # Stream the iterable rather than copying it into a second list. The CLI already
+    # loads a bounded identities document, but library callers may supply generators;
+    # retaining every identity here adds avoidable O(identity_count) memory.
+    identity_count = 0
     resources = 0
-    for identity in rows:
+    for identity in identities:
+        identity_count += 1
         owns = getattr(identity, "owns", ())
-        resources += len({str(value) for value in owns})
+        # A single resource identifier is a common library-caller shorthand. Treat
+        # strings as one identifier, not as an iterable of individual characters.
+        if isinstance(owns, (str, bytes)):
+            own_values = (owns,)
+        else:
+            try:
+                own_values = iter(owns)
+            except TypeError:
+                raise ValueError("identity owns must be a resource identifier or an iterable of identifiers") from None
+        # Identities loaded by the CLI normalize resource identifiers to strings, and
+        # the matrix runner deduplicates those normalized IDs within each owner.
+        resources += len({str(value) for value in own_values})
     checks = resources * max(0, identity_count - 1)
     baselines = resources
     return {

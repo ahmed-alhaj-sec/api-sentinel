@@ -43,7 +43,7 @@ ROOT = HERE.parents[1]  # tests/authz_matrix -> tests -> project root
 sys.path.insert(0, str(ROOT))
 import api_sentinel as s  # noqa: E402
 
-from .fixtures import Fixture  # noqa: E402
+from .fixtures import Fixture, Resp  # noqa: E402
 
 VULNERABLE, SECURE, POLICY, INDET = "VULNERABLE", "SECURE", "POLICY_DEPENDENT", "INDETERMINATE"
 EXPECTED = {VULNERABLE: "FINDING", SECURE: "NO_FINDING", POLICY: "NEEDS_INPUT", INDET: "NEEDS_INPUT"}
@@ -65,6 +65,9 @@ class IdSpec:
     owns: tuple = ()
     params: tuple = ()         # (("user_id", "42"),) fills {user_id} in URL templates
     owner_values: tuple = ()   # (("user_id", 42),) declared ownership values
+    principal_id: str | int | None = None
+    roles: tuple = ()
+    scope_values: tuple = ()
 
 
 @dataclass
@@ -79,6 +82,7 @@ class Access:
     owner_url: str | None = None
     accessor_url: str | None = None
     leak_marker: bytes | None = None
+    allowed_by_policy: bool = False  # the response is intentionally readable under the declared policy
 
 
 @dataclass
@@ -98,6 +102,9 @@ class Case:
     use_owns: bool = True           # cli: write 'owns' into identities.json?
     notes: str = ""
     actions: list = field(default_factory=list)  # stateful POST sub-actions: dicts with name, url, body, expect
+    authorization_policy: Any | None = None
+    verify_principals: bool = False
+    observed_principals: dict[str, str] | None = None
 
 
 @dataclass
@@ -174,7 +181,32 @@ def verdict(outcome: str) -> str:
 
 def _identities(case: Case):
     return [s.Identity(i.name, {"Authorization": f"Bearer {i.token}"}, list(i.owns),
-                       params=dict(i.params), owner_values=dict(i.owner_values)) for i in case.ids]
+                       params=dict(i.params), owner_values=dict(i.owner_values),
+                       principal_id=i.principal_id, roles=list(i.roles),
+                       scope_values=dict(i.scope_values)) for i in case.ids]
+
+
+def _fixture_app(case: Case):
+    """Add a synthetic /v1/me endpoint only for cases that exercise identity preflight.
+
+    The endpoint is part of the isolated loopback fixture, not a real API. When an explicit mapping is not
+    supplied, the expected principal IDs are reflected back. S17 overrides the mapping so two distinct
+    credential strings resolve to the same authenticated subject.
+    """
+    app = case.build()
+    if not case.verify_principals:
+        return app
+    subjects = case.observed_principals
+    if subjects is None:
+        subjects = {identity.token: str(identity.principal_id) for identity in case.ids}
+
+    def wrapped(req):
+        if req.method == "GET" and req.path == "/v1/me":
+            subject = subjects.get(req.token)
+            return Resp(200, {"sub": subject}) if subject is not None else Resp(401, {"error": "unauthorized"})
+        return app(req)
+
+    return wrapped
 
 
 def _run_engine(case: Case, fx: Fixture) -> ToolRun:
@@ -182,8 +214,11 @@ def _run_engine(case: Case, fx: Fixture) -> ToolRun:
     url = case.url.replace("{base}", fx.base)
     trail: list = []
     try:
+        if case.verify_principals:
+            s.verify_identity_independence(ids, fx.base + "/v1/me", "sub", TIMEOUT, trail)
         if case.mode == "matrix":
-            found, trail = s.run_authorization_matrix(url, ids, case.method, DEFAULT_OWNER_FIELDS, TIMEOUT)
+            found, trail = s.run_authorization_matrix(url, ids, case.method, DEFAULT_OWNER_FIELDS, TIMEOUT,
+                                                      log=trail, policy=case.authorization_policy)
         else:
             coll = case.collection_url.replace("{base}", fx.base)
             # The harness is the operator here. Its targets are loopback fixtures it owns, so the write opt-in is explicit.
@@ -193,6 +228,8 @@ def _run_engine(case: Case, fx: Fixture) -> ToolRun:
                                         allow_destructive=True, owner_fields=DEFAULT_OWNER_FIELDS, log=trail,
                                         actions=actions)
     except s.ConfigError as exc:  # includes DestructiveOperationRefused
+        return ToolRun(refused=str(exc), requests=len(trail))
+    except s.IdentityVerificationError as exc:
         return ToolRun(refused=str(exc), requests=len(trail))
     except s.TransportError as exc:
         return ToolRun(unreachable=str(exc), requests=len(trail))
@@ -384,7 +421,7 @@ def verify_access(case: Case, a: Access):
             sa, _ba, _ = _http(a.verb, acc_url, acc.token, payload)
             effect = _applied(fx.app, a.verb, int(rid))
             note = f"accessor {a.verb} -> HTTP {sa}; effect {'applied' if effect else 'not applied'}"
-    want = a.label in (VULNERABLE, POLICY, INDET)  # for undecidable labels the access itself must really happen
+    want = a.allowed_by_policy or a.label in (VULNERABLE, POLICY, INDET)
     ok = effect == want
     return ok, note + ("" if ok else f"  [ORACLE MISMATCH for label {a.label}]")
 
@@ -392,7 +429,7 @@ def verify_access(case: Case, a: Access):
 # --- running a case ------------------------------------------------------------------
 
 def run_case(case: Case) -> CaseResult:
-    with Fixture(case.build()) as fx:
+    with Fixture(_fixture_app(case)) as fx:
         run = _run_cli(case, fx) if case.mode == "cli" else _run_engine(case, fx)
         fixture_errors = list(fx.errors)
     keys = {(a.owner, a.accessor, a.verb) for a in case.oracle}

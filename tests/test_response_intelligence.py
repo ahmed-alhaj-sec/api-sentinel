@@ -128,3 +128,56 @@ def test_openxml_file_with_zip_signature_is_classified_as_office_not_plain_archi
                       entropy=0, headers=[], shape=None, preview="", body="", detected_format="zip",
                       body_sha256="b" * 64, decoded_size=4)
     assert s._body_kind(fp) == "office"
+
+
+def test_partial_content_range_json_is_not_parsed_or_used_as_complete_baseline():
+    payload = b'{"id": 1001, "owner_id": 42}'
+    with Fixture(lambda req: Resp(206, payload, "application/json", {
+        "Content-Range": "bytes 0-27/100",
+    })) as fx:
+        fp = s.request("GET", fx.base + "/record")
+    assert fp.partial_response is True
+    assert s._safe_json(fp) is None
+    assert not s._owner_baseline_ok(fp, None, "1001", collection=False)
+    info = s._response_intelligence(fp)
+    assert info["response_completeness"] == "partial"
+    assert info["partial_response"] is True
+    assert "sha256_prefix" not in info
+    assert "decoded_bytes" not in info
+
+
+def test_partial_status_is_detected_even_when_content_range_header_is_missing():
+    with Fixture(lambda req: Resp(206, b'{"id": 1001}', "application/json")) as fx:
+        fp = s.request("GET", fx.base + "/record")
+    assert fp.partial_response is True
+    assert s._safe_json(fp) is None
+
+
+def test_content_range_header_marks_otherwise_successful_status_as_partial():
+    with Fixture(lambda req: Resp(200, b'{"id": 1001}', "application/json", {
+        "Content-Range": "bytes 0-10/11",
+    })) as fx:
+        fp = s.request("GET", fx.base + "/record")
+    assert fp.status == 200
+    assert fp.partial_response is True
+    assert s._safe_json(fp) is None
+
+
+def test_multipart_byteranges_is_not_treated_as_a_complete_json_or_file_body():
+    payload = b"--range-boundary\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.7"
+    with Fixture(lambda req: Resp(200, payload, "multipart/byteranges; boundary=range-boundary")) as fx:
+        fp = s.request("GET", fx.base + "/record")
+    assert fp.partial_response is True
+    assert s._response_intelligence(fp)["response_completeness"] == "partial"
+
+
+def test_partial_owner_response_is_recorded_as_incomplete_baseline_in_authorization_matrix():
+    owner = s.Identity(name="owner", headers={}, owns=["1001"])
+    with Fixture(lambda req: Resp(206, {"id": 1001, "owner_id": 42}, "application/json")) as fx:
+        findings, trail = s.run_authorization_matrix(
+            fx.base + "/records/{id}", [owner], "GET", ["owner_id"], timeout=2.0)
+    assert len(findings) == 1
+    assert findings[0].check == "authorization-incomplete"
+    assert "partial HTTP representation" in findings[0].details["reason"]
+    assert trail[0]["partial_response"] is True
+    assert trail[0]["response_completeness"] == "partial"

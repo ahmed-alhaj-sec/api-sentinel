@@ -58,6 +58,9 @@ def test_report_dir_writes_four_reports_under_one_name_per_run_and_never_overwri
     assert first["summary"]["confirmed"] == 2 and "CONFIRMED" in html
     assert "Executive summary" in markdown and "Severity basis" in markdown
     assert sarif["version"] == "2.1.0" and len(sarif["runs"][0]["results"]) == 2
+    artifact_uri = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+    assert artifact_uri != "identities.json"
+    assert artifact_uri.endswith(".json") and artifact_uri.startswith("api-sentinel-")
 
 
 def test_report_dir_cannot_be_combined_with_the_outputs_it_replaces_and_writes_nothing():
@@ -96,3 +99,43 @@ def test_plan_only_without_base_url_is_refused_and_writes_nothing():
                                 "--output", str(target)])
     assert code == s.EXIT_CONFIG and "--plan-only needs --base-url" in err
     assert not target.exists()
+
+
+def test_html_and_markdown_include_idempotency_summary_without_any_key_value():
+    report = {
+        "findings": [],
+        "target": "local-fixture",
+        "status": "complete",
+        "generated_at": "2026-12-03T00:00:00Z",
+        "disclaimer": "synthetic report fixture",
+        "summary": {"confirmed": 0, "undetermined": 0, "incomplete": 0, "residue": 0},
+        "coverage": {"checks_run": 0, "passed": 0, "requests_sent": 0, "owned_resources_tested": 0,
+                     "access_pairs_tested": 0, "access_pairs_expected": 0, "access_pairs_not_run": 0,
+                     "owner_baselines_failed": 0, "owner_baselines_not_run": 0},
+        "workflow_intelligence": {
+            "summary": {
+                "confirmed_violations": 0,
+                "suspected_state_changes": 0,
+                "inconclusive": 0,
+                "unexpected_denials": 0,
+                "idempotency": {
+                    "configured_operations": 1,
+                    "observations": 2,
+                    "replays": 1,
+                    "verified_replays": 1,
+                    "violations": 0,
+                    "inconclusive_replays": 0,
+                    "missing_keys": 0,
+                    "operations_without_replays": 0,
+                },
+            },
+            "findings": [],
+        },
+    }
+    html = s.render_html(report)
+    markdown = s.render_markdown(report)
+
+    assert "Idempotency replays" in html
+    assert "Idempotency replay analysis" in markdown
+    assert "Replays with no observed change" in markdown
+    assert "idempotency_key" not in html + markdown

@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "states": ["draft", "submitted"],
+  "transitions": [
+    {
+      "operation": "submit",
+      "from": "draft",
+      "to": "submitted",
+      "roles": ["customer"]
+    }
+  ],
+  "idempotent_operations": ["submit"],
+  "observations": [
+    {
+      "resource_id": "example-order-1",
+      "principal": "example-customer",
+      "role": "customer",
+      "operation": "submit",
+      "from": "draft",
+      "to": "submitted",
+      "outcome": "applied",
+      "idempotency_key": "example-retry-key-001",
+      "state_diff": {
+        "complete": true,
+        "summary": {
+          "changed_paths": 1,
+          "added": 0,
+          "removed": 0,
+          "modified": 1,
+          "type_changed": 0,
+          "truncated": false
+        },
+        "changes": [
+          {
+            "path": "/status",
+            "change": "modified",
+            "before_type": "string",
+            "after_type": "string"
+          }
+        ]
+      }
+    },
+    {
+      "resource_id": "example-order-1",
+      "principal": "example-customer",
+      "role": "customer",
+      "operation": "submit",
+      "from": "submitted",
+      "to": "submitted",
+      "outcome": "applied",
+      "idempotency_key": "example-retry-key-001",
+      "state_diff": {
+        "complete": true,
+        "summary": {
+          "changed_paths": 0,
+          "added": 0,
+          "removed": 0,
+          "modified": 0,
+          "type_changed": 0,
+          "truncated": false
+        },
+        "changes": []
+      }
+    }
+  ]
+}

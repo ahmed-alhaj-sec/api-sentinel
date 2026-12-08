@@ -132,3 +132,43 @@ def test_all_untrusted_json_readers_use_limit_plus_one_reads(tmp_path, monkeypat
         with pytest.raises(error):
             loader(source)
         assert read_sizes[-1] == 33, (module.__name__, read_sizes[-1])
+
+
+def test_public_report_renderers_redact_unlabelled_tokens_and_jwts_at_the_library_boundary():
+    opaque = "ghp_" + "A" * 32
+    jwt = "headersegment123.payloadsegment123.signature123456"
+    report = {
+        "version": sentinel.__version__,
+        "target": "local-fixture",
+        "status": "complete",
+        "generated_at": "2026-12-04T00:00:00Z",
+        "disclaimer": "synthetic report fixture",
+        "summary": {"confirmed": 1, "undetermined": 0, "incomplete": 0, "residue": 0},
+        "coverage": {"checks_run": 1, "passed": 1, "requests_sent": 1,
+                     "owned_resources_tested": 1, "access_pairs_tested": 1,
+                     "access_pairs_expected": 1, "access_pairs_not_run": 0,
+                     "owner_baselines_failed": 0, "owner_baselines_not_run": 0},
+        "severity_summary": {"high": 1, "medium": 0, "low": 0},
+        "confidence_summary": {"high": 1, "medium": 0, "low": 0},
+        "findings": [{
+            "category": "confirmed", "check": "authorization-boundary", "severity": "high",
+            "confidence": "high", "score": 90, "method": "GET", "endpoint": "/orders/1",
+            "evidence": [f"diagnostic contains {opaque} and {jwt}"],
+            "recommendation": f"review response marker {opaque}",
+            "details": {"safe_note": f"nested diagnostic {jwt}"},
+        }],
+    }
+    original_evidence = report["findings"][0]["evidence"][0]
+
+    html = sentinel.render_html(report)
+    markdown = sentinel.render_markdown(report)
+    sarif = sentinel.render_sarif(report, f"reports/{opaque}/result.json")
+    sarif_text = json.dumps(sarif, ensure_ascii=False)
+
+    for rendered in (html, markdown, sarif_text):
+        assert opaque not in rendered
+        assert jwt not in rendered
+        assert "REDACTED" in rendered
+    assert opaque not in sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+    # Rendering is a boundary operation and must not mutate caller-owned report objects.
+    assert report["findings"][0]["evidence"][0] == original_evidence

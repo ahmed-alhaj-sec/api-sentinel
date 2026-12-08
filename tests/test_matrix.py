@@ -41,11 +41,11 @@ def _by_id(case_id):
 
 
 def test_scenario_count():
-    assert len({c.scenario for c in scenarios.CASES}) == 27
+    assert len({c.scenario for c in scenarios.CASES}) == 28
 
 
 def test_migrated_scenarios_are_present():
-    assert {"S21", "S22", "S23", "S24", "S25", "S26"} <= {c.scenario for c in scenarios.CASES}
+    assert {"S21", "S22", "S23", "S24", "S25", "S26", "S28"} <= {c.scenario for c in scenarios.CASES}
 
 
 def test_outcomes_match_pinned_baseline():
@@ -118,3 +118,44 @@ def test_secure_profile_is_not_flagged_and_its_evidence_is_not_misstated():
     t = next(x for x in r.rows if (x.owner, x.accessor) == ("alice", "bob"))
     assert t.outcome == "TN"
     assert not any("still show the original owner" in e for e in t.evidence)
+
+
+def test_explicit_authorization_policy_distinguishes_allowed_roles_shares_and_public_reads():
+    """A declared policy must suppress intended reads without hiding unrelated cross-principal access."""
+    admin_secure = _by_id("S14-admin-secure")
+    assert all(t.outcome == "TN" for t in admin_secure.rows)
+
+    admin_vulnerable = _by_id("S14-admin-vuln")
+    user_reads = [t for t in admin_vulnerable.rows if t.accessor != "admin"]
+    admin_reads = [t for t in admin_vulnerable.rows if t.accessor == "admin"]
+    assert user_reads and all(t.outcome == "TP" for t in user_reads)
+    assert admin_reads and all(t.outcome == "TN" for t in admin_reads)
+
+    shared_secure = _by_id("S15-share-secure")
+    assert all(t.outcome == "TN" for t in shared_secure.rows)
+    shared_vulnerable = _by_id("S15-share-vuln")
+    shared_pair = next(t for t in shared_vulnerable.rows if (t.owner, t.accessor) == ("alice", "bob"))
+    unshared = [t for t in shared_vulnerable.rows if (t.owner, t.accessor) != ("alice", "bob")]
+    assert shared_pair.outcome == "TN"
+    assert unshared and all(t.outcome == "TP" for t in unshared)
+
+    public = _by_id("S16-public")
+    assert all(t.outcome == "TN" for t in public.rows)
+
+
+def test_same_principal_preflight_stops_before_any_resource_authorization_request():
+    result = _by_id("S17-same-principal")
+    assert all(t.state == "REFUSED" and t.outcome == "NEEDS_INPUT" for t in result.rows)
+    assert result.requests == 2  # only the two read-only /v1/me preflight requests
+    assert result.tool_error is None
+
+
+def test_tenant_scope_policy_allows_same_scope_and_blocks_cross_scope_reads():
+    secure = _by_id("S28-tenant-secure")
+    assert all(t.outcome == "TN" for t in secure.rows)
+
+    vulnerable = _by_id("S28-tenant-vuln")
+    same_scope = [t for t in vulnerable.rows if (t.owner, t.accessor) in {("alice", "bob"), ("bob", "alice")}]
+    cross_scope = [t for t in vulnerable.rows if t not in same_scope]
+    assert len(same_scope) == 2 and all(t.outcome == "TN" for t in same_scope)
+    assert len(cross_scope) == 4 and all(t.outcome == "TP" for t in cross_scope)

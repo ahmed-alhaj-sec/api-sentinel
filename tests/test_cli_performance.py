@@ -41,6 +41,8 @@ def test_matrix_work_budget_refuses_before_target_connection(tmp_path):
     assert "connection failed" not in err
 
 
+
+
 def test_duplicate_resource_ids_do_not_duplicate_matrix_requests(tmp_path):
     identities = tmp_path / "identities.json"
     identities.write_text(json.dumps(IDENTITIES), encoding="utf-8")

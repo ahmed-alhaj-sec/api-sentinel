@@ -1,0 +1,16 @@
+{
+  "actions": [
+    {
+      "name": "approve",
+      "url": "https://api.example.test/orders/{id}/approve",
+      "body": {"decision": "approve"},
+      "expect": {"status": "approved"}
+    },
+    {
+      "name": "preview",
+      "url": "https://api.example.test/orders/{id}/preview",
+      "body": {},
+      "protected_response_fields": ["profile.email", "billing.account_reference"]
+    }
+  ]
+}

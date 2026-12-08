@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from resource_graph import infer_resource_graph
+
 MAX_SCHEMA_BYTES = 16 * 1024 * 1024
 _HTTP_METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 _PATH_PARAM = re.compile(r"\{([^{}]+)\}")
@@ -241,17 +243,202 @@ def _schema_findings(doc: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _operation_signature(op: dict[str, Any], path_item: dict[str, Any], root: dict[str, Any] | None = None) -> dict[str, Any]:
     params = _parameter_map(path_item, op, root)
+    body_parameter_present = any(where == "body" for (where, _name) in params)
     body_parameter_required = any(where == "body" and param.get("required") is True
                                    for (where, _name), param in params.items())
-    request_body_required = (bool((op.get("requestBody") or {}).get("required"))
-                             if isinstance(op.get("requestBody"), dict) else body_parameter_required)
+    request_body = _resolve_local_ref(op.get("requestBody"), root) if root is not None else op.get("requestBody")
+    request_body_required = (request_body.get("required") is True
+                             if isinstance(request_body, dict) else body_parameter_required)
     return {
-        "parameters": {f"{where}:{name}": {"required": bool(p.get("required")),
-                                                   "type": (p.get("schema", {}) or {}).get("type") if isinstance(p.get("schema"), dict) else p.get("type")}
+        "parameters": {f"{where}:{name}": {
+                            "required": bool(p.get("required")),
+                            "schema": (p.get("schema") if isinstance(p.get("schema"), dict) else
+                                       {key: p[key] for key in ("type", "format", "enum", "minimum", "maximum",
+                                                                "minLength", "maxLength") if key in p})}
                        for (where, name), p in sorted(params.items())},
         "responses": sorted(str(x) for x in (op.get("responses", {}) or {})),
+        "request_body_present": isinstance(op.get("requestBody"), dict) or body_parameter_present,
         "request_body_required": request_body_required,
     }
+
+
+def _component_schemas(doc: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    if isinstance(doc.get("components"), dict):
+        schemas = doc["components"].get("schemas", {})
+        base = "#/components/schemas"
+    else:
+        schemas = doc.get("definitions", {})
+        base = "#/definitions"
+    return (schemas if isinstance(schemas, dict) else {}), base
+
+
+def _security_requirements(doc: dict[str, Any], operation: dict[str, Any]) -> list[dict[str, tuple[str, ...]]] | None:
+    raw = operation.get("security", doc.get("security"))
+    if not isinstance(raw, list):
+        return None
+    normalized: list[dict[str, tuple[str, ...]]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        normalized.append({str(name): tuple(sorted(scopes))
+                           for name, scopes in item.items()
+                           if isinstance(scopes, list) and all(isinstance(scope, str) for scope in scopes)})
+        if len(normalized[-1]) != len(item):
+            return None
+    return normalized
+
+
+def _requirement_is_subset(candidate: dict[str, tuple[str, ...]],
+                           reference: dict[str, tuple[str, ...]]) -> bool:
+    """Whether candidate requires no more schemes/scopes than reference."""
+    for scheme, scopes in candidate.items():
+        if scheme not in reference or not set(scopes).issubset(reference[scheme]):
+            return False
+    return True
+
+
+def _security_weakened(old: list[dict[str, tuple[str, ...]]] | None,
+                        new: list[dict[str, tuple[str, ...]]] | None) -> bool:
+    # An undeclared security requirement in the new contract means no requirement is applied.
+    # An undeclared baseline remains ambiguous, so it is not treated as a regression.
+    if old is None or not old or any(not requirement for requirement in old):
+        return False
+    if new is None or not new or any(not requirement for requirement in new):
+        return True  # missing, explicit [] or an empty alternative means no security requirement
+    return any(_requirement_is_subset(candidate, reference) and candidate != reference
+               for candidate in new for reference in old)
+
+
+def _security_strengthened(old: list[dict[str, tuple[str, ...]]] | None,
+                           new: list[dict[str, tuple[str, ...]]] | None) -> bool:
+    if old is None or new is None or not new:
+        return False
+    if not old:
+        return True
+    return any(_requirement_is_subset(candidate, reference) and candidate != reference
+               for candidate in old for reference in new)
+
+
+def _schema_type(node: Any) -> Any:
+    return node.get("type") if isinstance(node, dict) else None
+
+
+def _pointer_escape(value: Any) -> str:
+    return str(value).replace("~", "~0").replace("/", "~1")
+
+
+def _compare_schema_node(old: Any, new: Any, pointer: str, changes: list[dict[str, Any]],
+                         old_root: dict[str, Any], new_root: dict[str, Any], depth: int = 0) -> None:
+    """Compare schema contracts recursively; never include schema sample/property values in reports."""
+    if depth > 32 or not isinstance(old, dict) or not isinstance(new, dict):
+        return
+    old = _resolve_local_ref(old, old_root)
+    new = _resolve_local_ref(new, new_root)
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return
+
+    def add(change: str, impact: str, message: str) -> None:
+        changes.append({"change": change, "impact": impact, "path": pointer,
+                        "method": "SCHEMA", "message": message})
+
+    old_type, new_type = _schema_type(old), _schema_type(new)
+    if old_type != new_type and old_type is not None and new_type is not None:
+        add("schema-type-changed", "breaking",
+            f"Schema type changed from {old_type!r} to {new_type!r}.")
+
+    for flag, change, message in (
+        ("readOnly", "schema-read-only-removed", "A read-only property is no longer marked read-only."),
+        ("writeOnly", "schema-write-only-removed", "A write-only property is no longer marked write-only."),
+    ):
+        if old.get(flag) is True and new.get(flag) is not True:
+            add(change, "security-regression", message)
+        elif old.get(flag) is not True and new.get(flag) is True:
+            add("schema-access-restriction-added", "review", f"Schema property is newly marked {flag}.")
+
+    if old.get("x-sensitive") is True and new.get("x-sensitive") is not True:
+        add("schema-sensitive-marker-removed", "security-regression",
+            "A property marked x-sensitive is no longer marked sensitive.")
+    elif old.get("x-sensitive") is not True and new.get("x-sensitive") is True:
+        add("schema-sensitive-marker-added", "review", "A property is newly marked x-sensitive.")
+
+    classification_rank = {"public": 0, "internal": 1, "personal": 2, "sensitive": 3, "secret": 4}
+    old_class, new_class = old.get("x-data-classification"), new.get("x-data-classification")
+    if old_class in classification_rank and new_class in classification_rank and old_class != new_class:
+        impact = "security-regression" if classification_rank[new_class] < classification_rank[old_class] else "review"
+        add("schema-data-classification-changed", impact,
+            f"Data classification changed from {old_class!r} to {new_class!r}.")
+
+    if old.get("format") != new.get("format") and old.get("format") is not None and new.get("format") is not None:
+        add("schema-format-changed", "review", "Schema format changed; verify client and server compatibility.")
+
+    old_enum, new_enum = old.get("enum"), new.get("enum")
+    if isinstance(old_enum, list) and isinstance(new_enum, list):
+        try:
+            removed = any(value not in new_enum for value in old_enum)
+            added = any(value not in old_enum for value in new_enum)
+        except Exception:
+            removed = added = False
+        if removed:
+            add("schema-enum-values-removed", "breaking", "One or more previously allowed enum values were removed.")
+        if added:
+            add("schema-enum-values-added", "non-breaking", "One or more allowed enum values were added.")
+
+    # Constraints becoming stricter can reject requests or responses that were previously valid.
+    tighter_when_increases = {"minimum", "minLength", "minItems", "minProperties"}
+    tighter_when_decreases = {"maximum", "maxLength", "maxItems", "maxProperties"}
+    for key in sorted(tighter_when_increases | tighter_when_decreases):
+        before, after = old.get(key), new.get(key)
+        if (isinstance(before, (int, float)) and not isinstance(before, bool)
+                and isinstance(after, (int, float)) and not isinstance(after, bool) and before != after):
+            tighter = after > before if key in tighter_when_increases else after < before
+            add("schema-constraint-tightened" if tighter else "schema-constraint-relaxed",
+                "breaking" if tighter else "non-breaking",
+                f"Schema constraint {key} changed from {before} to {after}.")
+
+    old_props = old.get("properties", {}) if isinstance(old.get("properties"), dict) else {}
+    new_props = new.get("properties", {}) if isinstance(new.get("properties"), dict) else {}
+    for prop in sorted(old_props.keys() - new_props.keys()):
+        changes.append({"change": "schema-property-removed", "impact": "breaking",
+                        "path": pointer + "/properties/" + _pointer_escape(prop), "method": "SCHEMA",
+                        "message": "A property was removed from the schema."})
+    for prop in sorted(new_props.keys() - old_props.keys()):
+        changes.append({"change": "schema-property-added", "impact": "non-breaking",
+                        "path": pointer + "/properties/" + _pointer_escape(prop), "method": "SCHEMA",
+                        "message": "A property was added to the schema."})
+    old_required = set(old.get("required", [])) if isinstance(old.get("required", []), list) else set()
+    new_required = set(new.get("required", [])) if isinstance(new.get("required", []), list) else set()
+    for prop in sorted(new_required - old_required):
+        changes.append({"change": "schema-property-now-required", "impact": "breaking",
+                        "path": pointer + "/required", "method": "SCHEMA",
+                        "message": f"Property {prop!r} became required."})
+    for prop in sorted(old_required - new_required):
+        changes.append({"change": "schema-property-no-longer-required", "impact": "non-breaking",
+                        "path": pointer + "/required", "method": "SCHEMA",
+                        "message": f"Property {prop!r} is no longer required."})
+    for prop in sorted(old_props.keys() & new_props.keys()):
+        _compare_schema_node(old_props[prop], new_props[prop],
+                             pointer + "/properties/" + _pointer_escape(prop),
+                             changes, old_root, new_root, depth + 1)
+    for child_key in ("items", "additionalProperties"):
+        if isinstance(old.get(child_key), dict) and isinstance(new.get(child_key), dict):
+            _compare_schema_node(old[child_key], new[child_key], pointer + "/" + child_key,
+                                 changes, old_root, new_root, depth + 1)
+    for child_key in ("allOf", "oneOf", "anyOf"):
+        old_children, new_children = old.get(child_key), new.get(child_key)
+        if isinstance(old_children, list) and isinstance(new_children, list):
+            for index, (old_child, new_child) in enumerate(zip(old_children, new_children)):
+                if isinstance(old_child, dict) and isinstance(new_child, dict):
+                    _compare_schema_node(old_child, new_child, pointer + f"/{child_key}/{index}",
+                                         changes, old_root, new_root, depth + 1)
+
+
+def _security_schemes(doc: dict[str, Any]) -> dict[str, Any]:
+    if str(doc.get("swagger", "")).startswith("2."):
+        value = doc.get("securityDefinitions", {})
+    else:
+        components = doc.get("components", {})
+        value = components.get("securitySchemes", {}) if isinstance(components, dict) else {}
+    return value if isinstance(value, dict) else {}
 
 
 def compare_schemas(current: dict[str, Any], baseline: dict[str, Any]) -> list[dict[str, Any]]:
@@ -264,12 +451,35 @@ def compare_schemas(current: dict[str, Any], baseline: dict[str, Any]) -> list[d
     for key in sorted(now_ops.keys() - old_ops.keys()):
         changes.append({"change": "operation-added", "impact": "non-breaking", "path": key[0], "method": key[1].upper(),
                         "message": "A new operation was added."})
+
+    old_schemes, new_schemes = _security_schemes(baseline), _security_schemes(current)
+    for name in sorted(old_schemes.keys() - new_schemes.keys()):
+        used = any(name in requirement
+                   for operation in old_ops.values()
+                   for requirement in (_security_requirements(baseline, operation) or []))
+        changes.append({"change": "security-scheme-removed", "impact": "review",
+                        "path": "/securitySchemes/" + _pointer_escape(name), "method": "SECURITY",
+                        "message": ("A previously declared authentication scheme was removed; verify whether an equivalent scheme replaced it."
+                                    if used else "An unused authentication scheme was removed; verify intended configuration.")})
+    for name in sorted(new_schemes.keys() - old_schemes.keys()):
+        changes.append({"change": "security-scheme-added", "impact": "non-breaking",
+                        "path": "/securitySchemes/" + _pointer_escape(name), "method": "SECURITY",
+                        "message": "A new authentication scheme was declared."})
+    for name in sorted(old_schemes.keys() & new_schemes.keys()):
+        if old_schemes[name] != new_schemes[name]:
+            changes.append({"change": "security-scheme-changed", "impact": "review",
+                            "path": "/securitySchemes/" + _pointer_escape(name), "method": "SECURITY",
+                            "message": "Authentication scheme configuration changed; verify whether protection was weakened."})
+
     old_paths = baseline.get("paths", {}) if isinstance(baseline.get("paths"), dict) else {}
     new_paths = current.get("paths", {}) if isinstance(current.get("paths"), dict) else {}
     for key in sorted(now_ops.keys() & old_ops.keys()):
         path, method = key
-        old = _operation_signature(old_ops[key], old_paths.get(path, {}), baseline)
-        new = _operation_signature(now_ops[key], new_paths.get(path, {}), current)
+        old_item = _resolve_local_ref(old_paths.get(path, {}), baseline)
+        new_item = _resolve_local_ref(new_paths.get(path, {}), current)
+        old = _operation_signature(old_ops[key], old_item if isinstance(old_item, dict) else {}, baseline)
+        new = _operation_signature(now_ops[key], new_item if isinstance(new_item, dict) else {}, current)
+        old_operation, new_operation = old_ops[key], now_ops[key]
         for param_key in sorted(old["parameters"].keys() - new["parameters"].keys()):
             changes.append({"change": "parameter-removed", "impact": "breaking", "path": path, "method": method.upper(),
                             "message": f"Parameter {param_key} was removed."})
@@ -283,60 +493,89 @@ def compare_schemas(current: dict[str, Any], baseline: dict[str, Any]) -> list[d
             if not before["required"] and after["required"]:
                 changes.append({"change": "parameter-now-required", "impact": "breaking", "path": path,
                                 "method": method.upper(), "message": f"Parameter {param_key} became required."})
-            if before.get("type") != after.get("type"):
-                changes.append({"change": "parameter-type-changed", "impact": "review", "path": path,
-                                "method": method.upper(), "message": f"Parameter {param_key} changed type from {before.get('type')} to {after.get('type')}."})
+            if before.get("schema") != after.get("schema"):
+                param_name = param_key.split(":", 1)[-1]
+                param_location = param_key.split(":", 1)[0]
+                _compare_schema_node(before.get("schema", {}), after.get("schema", {}),
+                                     f"/paths/{_pointer_escape(path)}/{method}/parameters/{param_location}/{_pointer_escape(param_name)}/schema",
+                                     changes, baseline, current)
         for code in sorted(set(old["responses"]) - set(new["responses"])):
             changes.append({"change": "response-removed", "impact": "breaking", "path": path, "method": method.upper(),
                             "message": f"Response {code} was removed."})
+        for code in sorted(set(new["responses"]) - set(old["responses"])):
+            changes.append({"change": "response-added", "impact": "non-breaking", "path": path, "method": method.upper(),
+                            "message": f"Response {code} was added."})
+        if not old["request_body_present"] and new["request_body_present"]:
+            changes.append({"change": "request-body-added", "impact": "non-breaking", "path": path,
+                            "method": method.upper(), "message": "An optional or required request body was added."})
+        elif old["request_body_present"] and not new["request_body_present"]:
+            changes.append({"change": "request-body-removed", "impact": "breaking", "path": path,
+                            "method": method.upper(), "message": "A previously declared request body was removed."})
         if not old["request_body_required"] and new["request_body_required"]:
             changes.append({"change": "request-body-now-required", "impact": "breaking", "path": path,
                             "method": method.upper(), "message": "Request body changed from optional to required."})
-    def component_schemas(doc: dict[str, Any]) -> dict[str, Any]:
-        if isinstance(doc.get("components"), dict):
-            schemas = doc["components"].get("schemas", {})
-        else:
-            schemas = doc.get("definitions", {})
-        return schemas if isinstance(schemas, dict) else {}
+        if old_operation.get("operationId") != new_operation.get("operationId"):
+            if old_operation.get("operationId") is not None and new_operation.get("operationId") is not None:
+                changes.append({"change": "operation-id-changed", "impact": "review", "path": path,
+                                "method": method.upper(), "message": "operationId changed; generated clients may need updates."})
+        old_security = _security_requirements(baseline, old_operation)
+        new_security = _security_requirements(current, new_operation)
+        if old_security != new_security and old_security is not None:
+            if _security_weakened(old_security, new_security):
+                impact, change = "security-regression", "operation-security-weakened"
+                message = "The operation now accepts a less restrictive or explicitly public security requirement."
+            elif _security_strengthened(old_security, new_security):
+                impact, change = "review", "operation-security-strengthened"
+                message = "The operation now requires stronger authentication or authorization scopes."
+            else:
+                impact, change = "review", "operation-security-changed"
+                message = "The operation security requirement changed; verify intended access behavior."
+            changes.append({"change": change, "impact": impact, "path": path, "method": method.upper(),
+                            "message": message})
 
-    old_schemas = component_schemas(baseline)
-    new_schemas = component_schemas(current)
-    component_base = "#/definitions" if (baseline.get("swagger") or "").startswith("2.") else "#/components/schemas"
-    current_component_base = "#/definitions" if (current.get("swagger") or "").startswith("2.") else "#/components/schemas"
+        # Compare inline request/response schemas as well as reusable components.
+        for operation_section in ("requestBody", "responses"):
+            before_section = old_operation.get(operation_section, {})
+            after_section = new_operation.get(operation_section, {})
+            if operation_section == "requestBody":
+                before_section = _resolve_local_ref(before_section, baseline)
+                after_section = _resolve_local_ref(after_section, current)
+                before_media = before_section.get("content", {}) if isinstance(before_section, dict) else {}
+                after_media = after_section.get("content", {}) if isinstance(after_section, dict) else {}
+                sections = [("requestBody", before_media, after_media)]
+            else:
+                sections = []
+                for code in sorted(set(before_section if isinstance(before_section, dict) else {}) &
+                                   set(after_section if isinstance(after_section, dict) else {})):
+                    before_resp = _resolve_local_ref(before_section[code], baseline)
+                    after_resp = _resolve_local_ref(after_section[code], current)
+                    before_media = before_resp.get("content", {}) if isinstance(before_resp, dict) else {}
+                    after_media = after_resp.get("content", {}) if isinstance(after_resp, dict) else {}
+                    sections.append((f"responses/{code}", before_media, after_media))
+            for section, before_media, after_media in sections:
+                if not isinstance(before_media, dict) or not isinstance(after_media, dict):
+                    continue
+                for media in sorted(set(before_media) & set(after_media)):
+                    old_media = before_media[media]
+                    new_media = after_media[media]
+                    old_schema = old_media.get("schema") if isinstance(old_media, dict) else None
+                    new_schema = new_media.get("schema") if isinstance(new_media, dict) else None
+                    if isinstance(old_schema, dict) and isinstance(new_schema, dict):
+                        _compare_schema_node(old_schema, new_schema,
+                                             f"/paths/{_pointer_escape(path)}/{method}/{section}/{media}/schema",
+                                             changes, baseline, current)
+
+    old_schemas, old_base = _component_schemas(baseline)
+    new_schemas, new_base = _component_schemas(current)
     for name in sorted(old_schemas.keys() - new_schemas.keys()):
-        changes.append({"change": "schema-component-removed", "impact": "breaking", "path": f"{component_base}/{name}",
+        changes.append({"change": "schema-component-removed", "impact": "breaking", "path": f"{old_base}/{_pointer_escape(name)}",
                         "method": "SCHEMA", "message": f"Schema component {name!r} was removed."})
     for name in sorted(new_schemas.keys() - old_schemas.keys()):
-        changes.append({"change": "schema-component-added", "impact": "non-breaking", "path": f"{current_component_base}/{name}",
+        changes.append({"change": "schema-component-added", "impact": "non-breaking", "path": f"{new_base}/{_pointer_escape(name)}",
                         "method": "SCHEMA", "message": f"Schema component {name!r} was added."})
     for name in sorted(old_schemas.keys() & new_schemas.keys()):
-        old_props = old_schemas[name].get("properties", {}) if isinstance(old_schemas[name], dict) else {}
-        new_props = new_schemas[name].get("properties", {}) if isinstance(new_schemas[name], dict) else {}
-        if not isinstance(old_props, dict): old_props = {}
-        if not isinstance(new_props, dict): new_props = {}
-        for prop in sorted(old_props.keys() - new_props.keys()):
-            changes.append({"change": "schema-property-removed", "impact": "breaking", "path": f"{component_base}/{name}/properties/{prop}",
-                            "method": "SCHEMA", "message": f"Property {prop!r} was removed from schema {name!r}."})
-        for prop in sorted(new_props.keys() - old_props.keys()):
-            changes.append({"change": "schema-property-added", "impact": "non-breaking", "path": f"{current_component_base}/{name}/properties/{prop}",
-                            "method": "SCHEMA", "message": f"Property {prop!r} was added to schema {name!r}."})
-        old_required = set(old_schemas[name].get("required", [])) if isinstance(old_schemas[name], dict) else set()
-        new_required = set(new_schemas[name].get("required", [])) if isinstance(new_schemas[name], dict) else set()
-        for prop in sorted(new_required - old_required):
-            changes.append({"change": "schema-property-now-required", "impact": "breaking",
-                            "path": f"{current_component_base}/{name}/required", "method": "SCHEMA",
-                            "message": f"Property {prop!r} became required in schema {name!r}."})
-        for prop in sorted(old_required - new_required):
-            changes.append({"change": "schema-property-no-longer-required", "impact": "non-breaking",
-                            "path": f"{component_base}/{name}/required", "method": "SCHEMA",
-                            "message": f"Property {prop!r} is no longer required in schema {name!r}."})
-        for prop in sorted(old_props.keys() & new_props.keys()):
-            old_type = old_props[prop].get("type") if isinstance(old_props[prop], dict) else None
-            new_type = new_props[prop].get("type") if isinstance(new_props[prop], dict) else None
-            if old_type != new_type:
-                changes.append({"change": "schema-property-type-changed", "impact": "breaking",
-                                "path": f"{current_component_base}/{name}/properties/{prop}", "method": "SCHEMA",
-                                "message": f"Property {prop!r} changed type from {old_type!r} to {new_type!r}."})
+        _compare_schema_node(old_schemas[name], new_schemas[name],
+                             f"{new_base}/{_pointer_escape(name)}", changes, baseline, current)
 
     old_version = (baseline.get("info") or {}).get("version") if isinstance(baseline.get("info"), dict) else None
     new_version = (current.get("info") or {}).get("version") if isinstance(current.get("info"), dict) else None
@@ -345,7 +584,6 @@ def compare_schemas(current: dict[str, Any], baseline: dict[str, Any]) -> list[d
                         "message": f"API version changed from {old_version!r} to {new_version!r}."})
     return changes
 
-
 def analyze_openapi(path: str, baseline_path: str | None = None) -> dict[str, Any]:
     current = load_schema(path)
     findings = _schema_findings(current)
@@ -353,6 +591,7 @@ def analyze_openapi(path: str, baseline_path: str | None = None) -> dict[str, An
     result: dict[str, Any] = {"tool": "api-sentinel", "feature": "api-schema-intelligence", "analysis": "offline-static",
                               "schema_version": version, "operation_count": len(_operations(current)),
                               "path_count": len(current.get("paths", {})) if isinstance(current.get("paths"), dict) else 0,
+                              "resource_graph": infer_resource_graph(current),
                               "findings": findings,
                               "disclaimer": "Static contract analysis only. It does not send requests or prove runtime security behavior."}
     if baseline_path:
@@ -361,6 +600,7 @@ def analyze_openapi(path: str, baseline_path: str | None = None) -> dict[str, An
         result["compatibility"] = {"baseline_version": (baseline.get("openapi") or baseline.get("swagger")),
                                    "current_version": version, "changes": changes,
                                    "breaking": sum(1 for item in changes if item["impact"] == "breaking"),
+                                   "security_regressions": sum(1 for item in changes if item["impact"] == "security-regression"),
                                    "review": sum(1 for item in changes if item["impact"] == "review"),
                                    "non_breaking": sum(1 for item in changes if item["impact"] == "non-breaking")}
     result["finding_summary"] = {level: sum(1 for item in findings if item["severity"] == level)

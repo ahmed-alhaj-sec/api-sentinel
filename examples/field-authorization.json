@@ -1,0 +1,115 @@
+{
+  "version": 1,
+  "principals": [
+    {
+      "name": "owner",
+      "roles": [
+        "owner"
+      ]
+    },
+    {
+      "name": "member",
+      "roles": [
+        "member"
+      ]
+    },
+    {
+      "name": "support",
+      "roles": [
+        "support"
+      ]
+    }
+  ],
+  "resources": [
+    {
+      "id": "profile-1"
+    }
+  ],
+  "fields": [
+    {
+      "path": "/display_name",
+      "sensitivity": "public",
+      "read_roles": [
+        "owner",
+        "member",
+        "support"
+      ],
+      "update_roles": [
+        "owner",
+        "member"
+      ]
+    },
+    {
+      "path": "/email",
+      "sensitivity": "personal",
+      "read_roles": [
+        "owner",
+        "support"
+      ],
+      "update_roles": [
+        "owner"
+      ]
+    },
+    {
+      "path": "/account/role",
+      "sensitivity": "sensitive",
+      "read_roles": [
+        "owner",
+        "support"
+      ],
+      "read_only": true
+    },
+    {
+      "path": "/password_hash",
+      "sensitivity": "secret",
+      "read_roles": [],
+      "read_only": true
+    },
+    {
+      "path": "/profile/member_ref",
+      "sensitivity": "personal",
+      "read_roles": [
+        "owner"
+      ],
+      "read_only": true,
+      "redact_path": true
+    }
+  ],
+  "observations": [
+    {
+      "principal": "member",
+      "resource": "profile-1",
+      "action": "read",
+      "field": "/email",
+      "outcome": "allow"
+    },
+    {
+      "principal": "member",
+      "resource": "profile-1",
+      "action": "update",
+      "field": "/account/role",
+      "outcome": "allow"
+    },
+    {
+      "principal": "support",
+      "resource": "profile-1",
+      "action": "read",
+      "field": "/email",
+      "outcome": "allow"
+    },
+    {
+      "principal": "owner",
+      "resource": "profile-1",
+      "action": "update",
+      "field": "/email",
+      "outcome": "deny"
+    },
+    {
+      "principal": "member",
+      "resource": "profile-1",
+      "action": "read",
+      "field": "/password_hash",
+      "outcome": "deny"
+    }
+  ]
+}

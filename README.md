@@ -1,8 +1,8 @@
 # API Sentinel
 
-**API security research toolkit for authorized environments: BOLA regression testing, GraphQL and API schema analysis, authentication posture review, and role/resource/action authorization analysis.**
+**API security research toolkit for authorized environments: BOLA regression testing, workflow transition analysis, GraphQL and API schema analysis, authentication posture review, role/resource/action authorization, and field-level authorization analysis.**
 
-**Current development release: 0.31.1 (2026-12-01).** The runtime uses the Python standard library only. The package declares Python 3.9 or newer; this release was validated in the available Python 3.13.5 Linux environment. Windows and macOS have not been independently verified.
+**Current development snapshot: 0.47.67 hardens detached Central receipts. Central JSON is now redacted before derived checksums and receipts are generated, preventing safe redaction from invalidating the saved report's integrity metadata. Optional receipt v2 HMAC authentication is available through `--central-receipt-hmac-env`; the key is read only from the named environment variable and must contain at least 32 UTF-8 bytes. Legacy unkeyed v1 receipts remain supported. HMAC proves possession of a shared key, not personal identity or non-repudiation.** Core scanning and offline analysis use the Python standard library; plugin dependency validation requires `packaging>=23`. The package declares Python 3.9 or newer.
 
 The 0.30.0 stable line froze JSON report schema 5 and plugin API 1.0. The report validator continues to accept supported schema 3 and 4 reports. Stable means the release gate and compatibility suite passed; it does not mean that every API vulnerability can be detected or that a report is proof of exploitability. See [the 0.31.1 release notes](docs/RELEASE_0.31.1.md) for the implemented changes and verification limits.
 
@@ -10,7 +10,7 @@ API Sentinel answers one question for an API: *can an identity that does not own
 You give it two or more identities (for example Alice and Bob), the resources each one owns, and the URL of the
 endpoint. It requests each resource as the other identities and reports only what the evidence supports.
 
-It is a command-line tool written in Python with the standard library only. GraphQL, API schema, authentication, and authorization-intelligence modes analyze local files offline and do not contact a target.
+It is a command-line tool written in Python. Core scanning and offline analysis use the standard library; plugin dependency validation uses the `packaging` runtime dependency. GraphQL, API schema, authentication, authorization, field-authorization, workflow, and WebSocket intelligence modes analyze local files offline and do not contact a target.
 
 > **Authorization warning.** Use API Sentinel only against systems you own or are explicitly authorized to test.
 > The stateful mode creates, modifies and deletes resources on the target. Use it only on a disposable environment.
@@ -33,12 +33,14 @@ It is a command-line tool written in Python with the standard library only. Grap
   owner's own read afterwards shows the change or the deletion, and a second read of the owner's record shows it again.
   The write is sent once. A `200` or `204` alone is never a finding. A write the target rejects as malformed (`400` or
   `422`) is UNDETERMINED, not a pass.
-- **POST sub-actions, through the opt-in stateful flow (`--actions FILE`).** An operation such as
-  `POST /orders/{id}/cancel`, declared in a file, is sent once by each non-owner. It is reported only when the owner's own
-  record afterwards shows the result that the file declares. A status code alone is never a finding.
+- **POST sub-actions and opt-in response-only POST disclosure checks, through the stateful flow (`--actions FILE`).**
+  State-changing actions are judged from the owner's subsequent resource state. Response-only actions can compare
+  explicitly protected JSON fields against the owner's pre-action snapshot, even when the POST response status is 403.
+  A POST is sent at most once and is never replayed; unconfigured response paths are not guessed.
 
-Each result is one of: **confirmed** (the evidence rules were met and a second pass reproduced them; a lead for human
-validation, not proof), **undetermined** (the tool declined to decide, including a leak that did not reproduce),
+Each result is one of: **confirmed** (the evidence rules were met; stateful reads/writes are rechecked where safe, while
+a response-only POST disclosure is a single observed match of an explicitly protected value and is confidence-calibrated
+without replaying the POST), **undetermined** (the tool declined to decide, including a leak that did not reproduce),
 **incomplete** (a check could not run), **residue** (a resource the scan created was left on the target), or **info**
 (for example, a write that had no effect). A cleanup result may also be **residue_or_unknown** when the tool cannot
 prove that a created resource was removed.
@@ -47,7 +49,11 @@ prove that a created resource was removed.
 
 - HTTP response bodies are capped at **2 MiB** by default. Larger responses are marked `truncated`; incomplete JSON is
   never parsed, and truncated text or other representations are treated as **undetermined**, not as a confirmed leak
-  or a clean result. The report trail includes the `truncated` flag.
+  or a clean result. HTTP `206 Partial Content`, any response carrying `Content-Range`, and
+  `multipart/byteranges` are separately marked as partial: their JSON is not parsed as a whole object, they cannot
+  establish an owner's complete baseline, and partial text/binary payloads are not compared as complete resources.
+  A partial owner re-read also cannot verify or rule out a stateful write. The report trail records both
+  `truncated` and `partial_response` independently.
 - JSON shape summaries stop at a bounded nesting depth, and malformed/deep JSON is handled as unevaluable rather than
   crashing the run.
 - Stateful cleanup runs even when a baseline or an individual test raises a transport error. A non-2xx cleanup
@@ -90,7 +96,7 @@ If a request cap or deadline stops a run, API Sentinel exits with code `3` and w
 `request_safety` object records the exact HTTP request count, cleanup and normal request counts, remaining slots,
 rate, elapsed time and stop reason. Review partial coverage; it is not a clean pass.
 
-## Reporting & calibration (0.17.0)
+## Reporting & calibration (0.17.0–0.35.0)
 
 Version 0.17.0 separates **severity** (provisional impact) from **confidence** (strength of the observed evidence).
 A repeatable cross-identity read or state change is reported at no higher than High automatically: one tested object
@@ -102,6 +108,9 @@ therefore never inferred by the scanner. Analysts should validate those impact f
   basis and why Critical was not inferred.
 - Without a reproduced second pass, a confirmed lead's confidence is capped at **Medium** and its evidence score at
   **70**. A reproduced result can retain High confidence. Discovery-inferred ownership remains Medium confidence.
+- A BOLA check name alone never makes a result confirmed: the finding must explicitly carry `status: confirmed`.
+  Manual-review and unresolved states remain undetermined. A stale confirmed status is forcibly downgraded when the
+  second-pass metadata says `not_reproduced`, `not_rechecked`, or `second_pass_only`.
 - The numeric `score` is an evidence heuristic, **not CVSS**, not a probability and not a business-impact score.
 - `--markdown-output FILE` writes a copy-ready report with summary, evidence, assessment and recommended verification.
   Values returned by the API are escaped before entering the Markdown output.
@@ -132,9 +141,10 @@ and audio/video media. PNG, GIF, BMP and WebP dimensions are read from a small h
 - `gzip` and `deflate` HTTP content encodings are decoded with the same output cap. Unsupported encodings (for example
   Brotli when no decoder is installed), malformed streams and decompression expansion beyond the cap are marked
   unevaluable or truncated; the tool does not parse the undecoded bytes as JSON or text.
-- Complete binary responses receive a SHA-256 fingerprint. The raw file bytes are not included in JSON, HTML, SARIF,
-  console output or request trails. Reports include only a short digest prefix, detected format, decoded size and,
-  when available, image dimensions.
+- Complete binary responses receive a SHA-256 fingerprint. Partial HTTP range representations do not receive a
+  reportable whole-file fingerprint. The raw file bytes are not included in JSON, HTML, SARIF, console output or
+  request trails. Reports include only a short digest prefix, detected format, decoded size and, when available,
+  image dimensions.
 - When both identities receive byte-identical binary content for the same declared resource, the result is
   **undetermined** with a comparison signal, not a confirmed BOLA finding. Identical images or documents can be public,
   shared or generic; an operator must confirm the authorization policy.
@@ -230,6 +240,15 @@ The policy file describes the resource representation:
 records. `shared_with_field` must be a JSON list of principal IDs. `read_any_roles` are roles allowed to read any record
 of this resource type. Role names are normalized to lowercase. Omit rules that do not exist in the API.
 
+For tenant-scoped resources, add a `scope_values` object to every identity and set `resource.scope_field` to the
+matching field in the owner record. A matching declared scope permits the read; a different scope expects denial.
+The owner record must also match the owner's own declared scope. Missing or conflicting scope data is undetermined.
+Explicit role, public, and shared-with rules are evaluated before the scope comparison, so only configure those
+exceptions when the application really permits them across scopes.
+
+For example, an identity can include `"scope_values": {"tenant_id": "org-north"}`, while the policy includes
+`"scope_field": "tenant_id"`.
+
 Run with the identity preflight enabled:
 
 ```bash
@@ -261,21 +280,29 @@ must verify that the policy matches the target application's actual access-contr
   audio and video responses, but do not extract document text, image pixels, archive members or embedded Office data.
   Byte-identical content is a review signal and remains undetermined, not a confirmed authorization leak.
 - **Partial views.** A response that carries only part of the record (for example a status) is not judged.
-- **Same-principal identities.** Two tokens of one account are treated as two identities.
-- **Unauthenticated access, token or JWT claims, GraphQL, gRPC, rate limits, race conditions, business-logic
-  authorization, and tenant scoping** beyond the fields you name in `--ownership-fields`.
+- **Same-principal identities when preflight is omitted.** Distinct credential strings do not prove distinct accounts.
+  Configure `--identity-check-url` and `--identity-check-field` with a read-only authenticated-principal endpoint and
+  provide a unique `principal_id` for every identity. API Sentinel then checks each credential before the matrix and
+  refuses to run authorization comparisons if a returned subject is missing, mismatched, duplicated, or unreadable.
+- **Automatic business-rule discovery.** Workflow Intelligence requires an explicit policy; the live mode collects
+  only the configured state field during the existing stateful owner-side reads. It does not infer undocumented rules
+  or passively monitor arbitrary API traffic.
+- **Unauthenticated access, token or JWT claims, GraphQL runtime behavior, gRPC, rate limits, race conditions, and
+  tenant scoping that is not explicitly modelled.** The optional `resource.scope_field` policy compares declared
+  owner/accessor scope values for read-only authorization checks; it cannot infer undocumented tenant relationships
+  or application-specific cross-tenant exceptions.
 
 A clean result does not prove that an API is secure.
 
 ## Requirements and installation
 
 The distribution is modular. `api_sentinel.py` provides the main CLI and scan engine; the adjacent Python modules provide
-GraphQL/schema/authentication/authorization analysis, plugins, the local dashboard, CI evaluation, and performance
+GraphQL/schema/authentication/authorization/workflow analysis, plugins, the local dashboard, CI evaluation, and performance
 helpers. Install or keep the complete source distribution together; copying only `api_sentinel.py` is not sufficient.
 The tests, synthetic authorization matrix, demo API, and GitHub Action examples are development/integration material.
 
 - Runtime requirement: Python 3.9 or newer (as declared in `pyproject.toml`). The 0.30.2 baseline was exercised on Python 3.13.5/Linux. Version 0.31.0 added a GitHub Actions matrix for Python 3.9–3.13 on Ubuntu and macOS; local source parsing is not a substitute for completed hosted jobs.
-- Runtime dependencies: Python standard library only.
+- Runtime dependencies: `packaging>=23` for plugin dependency validation; core scanning and offline analysis otherwise use the Python standard library.
 - Development tests: `pytest` is required. Install it with `pip install -e '.[dev]'` when working from source.
 
 Run it from the source directory without installing:
@@ -290,7 +317,7 @@ the PEP 517 build backend (`setuptools>=68`) to be available. Installing the pre
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-pip install ./dist/api_sentinel-0.31.1-py3-none-any.whl
+pip install ./dist/api_sentinel-0.36.4-py3-none-any.whl
 api-sentinel --version
 api-sentinel --help
 ```
@@ -353,7 +380,7 @@ api-sentinel --yes-i-am-authorized --url URL --identities FILE [options]
 | `--stateful --collection-url URL` | Also run the create-then-cross-access flow. Needs `--allow-destructive`. |
 | `--actions FILE` | Also send the POST sub-actions declared in FILE, in the stateful flow. Needs `--stateful` and `--allow-destructive`. See *POST sub-actions*. |
 | `--fail-on {none,high,critical}` | Exit `1` when a confirmed finding is at or above this severity. Default: `high`. |
-| `--ci-evaluate REPORT [--ci-policy FILE]` | Evaluate a saved, integrity-validated JSON report offline against a CI policy. |
+| `--ci-evaluate REPORT [--ci-baseline REPORT] [--ci-policy FILE]` | Evaluate a saved report offline; optionally compare it with a same-target historical baseline as part of the same CI decision. |
 | `--ci-format {github,gitlab,json} --ci-output FILE` | Write a GitHub Job Summary, GitLab Code Quality artifact, or machine-readable gate decision. |
 | `--max-matrix-checks N` | Preflight cap for distinct owner/resource/accessor comparisons (default `10000`, hard maximum `1000000`). |
 | `--performance-output FILE` | Write privacy-preserving runtime and workload metrics after an active scan. |
@@ -362,11 +389,13 @@ api-sentinel --yes-i-am-authorized --url URL --identities FILE [options]
 | `--method GET` | Only GET is accepted. Any other method is refused before a request is sent. |
 | `--baseline-ids a,b,c`, `--fuzz` | Behavioral baseline. Deviations are reported as undetermined anomalies only. They cannot run alone: a run with no authorization check is refused (exit 2). |
 | `--token-a T --token-b T --test-id ID` | Two-identity shorthand: token A owns `ID`; token B must not read it. |
-| `--openapi FILE [--graph]` | List the operations in an OpenAPI (JSON) file, or print a heuristic resource graph. It tests nothing: exit `0` only means the file was read. |
-| `--graphql-schema FILE [--graphql-query FILE]` | Analyze GraphQL SDL or introspection JSON and optionally validate a query/mutation document. Offline only; no introspection request is sent. |
+| `--openapi FILE [--graph]` | List the operations in an OpenAPI (JSON) file, or print a heuristic resource graph. The graph is structural context only; it does not prove ownership or grant permissions. It tests nothing: exit `0` only means the file was read. |
+| `--graphql-schema FILE [--graphql-query FILE] [--graphql-baseline FILE]` | Analyze GraphQL SDL or introspection JSON, optionally validate an operation document, and compare the schema with a prior snapshot. Offline only; no introspection request is sent. |
 | `--graphql-output FILE` | Optional JSON report for GraphQL Intelligence. Requires `--graphql-schema`. |
 | `--schema-audit FILE [--schema-baseline FILE]` | Audit OpenAPI/Swagger JSON and optionally compare it with a prior schema for breaking changes. Offline only. |
 | `--schema-output FILE` | Optional JSON report for API Schema Intelligence. Requires `--schema-audit`. |
+| `--authz-baseline FILE` | With `--authz-audit`, compare a prior authorization-matrix policy snapshot for newly granted actions, principal-role assignments, organization memberships and resource organization-scope changes. Offline only. |
+| `--field-authz-baseline FILE` | With `--field-authz-audit`, compare a prior field-policy snapshot for sensitivity downgrades, broader role grants, principal lifecycle, and resource inventory changes. Offline only. |
 | `--ownership-fields a,b,c` | Response fields treated as ownership signals. |
 | `--identity-check-url URL` | Optional read-only endpoint returning the authenticated principal for each identity. |
 | `--identity-check-field PATH` | Dotted JSON field containing the principal ID; requires `--identity-check-url` and `principal_id` on every identity. |
@@ -384,7 +413,7 @@ api-sentinel --yes-i-am-authorized --url URL --identities FILE [options]
 | `--report-dir DIR` | Write JSON, HTML, SARIF and Markdown reports into DIR under one unique, timestamped name. Existing reports are never overwritten. Not allowed with individual output flags. |
 | `--openapi FILE --base-url URL [--plan-only]` | Build a test plan from an OpenAPI file against URL and run it. `--plan-only` prints and saves the plan and sends nothing. See *OpenAPI test plan*. |
 | `--version` | Print the version and exit. |
-| `--id-field FIELD` | Name of the response field that carries the resource id, for example `book_title`. Used for matching records and for discovery. Replaces the default id names for the run. |
+| `--id-field FIELD` | Response field carrying the resource id. Accepts a top-level name (`book_title`), dotted object path (`metadata.resource.key`), or JSON Pointer (`/metadata/resource/key`). Used for matching and discovery; replaces the default id names for the run. Array indexes are not supported. |
 | `--no-recheck` | Skip the second pass. A single-pass result may still be reported as a confirmed lead, but report calibration caps it at Medium confidence and a 70-point evidence score. See *Confirmation: the second pass* and *Reporting & calibration*. |
 
 ### Identities file
@@ -460,10 +489,12 @@ as confirmed: the tool cannot prove an intermittent leak from one response.
 
 ## POST sub-actions (`--actions`)
 
-Some operations change a resource through a POST rather than a PATCH, PUT or DELETE, for example
-`POST /orders/{id}/cancel`. `--actions FILE` declares such actions for the stateful flow. They are sent only there, so
-they need `--stateful`, and therefore `--allow-destructive`. The tool never discovers an action: an action that is not in
-the file is never sent.
+Some operations use POST rather than PATCH, PUT or DELETE, for example `POST /orders/{id}/cancel`. The
+`--actions FILE` option declares which POST actions may be sent during the stateful flow. They are never discovered or
+invented by the tool. Because a POST can change server state, the flow still requires `--stateful` and
+`--allow-destructive`, and must be used only against an explicitly authorized disposable environment.
+
+A state-changing action declares `expect`, the values the owner's record must show after the action:
 
 ```json
 {
@@ -478,29 +509,92 @@ the file is never sent.
 }
 ```
 
+A POST can also return protected data without changing the resource. To check that response-only case, declare
+`protected_response_fields` and omit `expect`:
+
+```json
+{
+  "actions": [
+    {
+      "name": "preview",
+      "url": "https://staging.example.com/orders/{id}/preview",
+      "body": {},
+      "protected_response_fields": ["profile.email", "billing.account_reference"]
+    }
+  ]
+}
+```
+
 - `name` labels the action in the report. It starts with a letter, holds letters, digits, `_` or `-` (up to 64
-  characters), and is neither an HTTP method name (`GET`, `PATCH`, `PUT`, `DELETE` or `POST`) nor a name already used.
-- `url` must contain `{id}`, and it is checked against `--allow-host` before the first request. Other `{names}` are filled
-  from each identity's `params`, as for `--url`. A nested route such as `/users/{user_id}/orders/{id}/cancel` is tried with
-  the owner's `user_id` and with the accessor's own, as the verbs are.
+  characters), and is neither an HTTP method name nor a name already used.
+- `url` must contain `{id}` and is checked against `--allow-host` before the first request. Other `{names}` are filled
+  from each identity's `params`, as for `--url`.
 - `body` is the JSON object sent with the POST. It defaults to `{}`.
-- `expect` gives the values the owner's record must show once the action has taken effect, for example
-  `{"status": "cancelled"}`. It is required, it must not be empty, and no value may be `null`.
+- `expect` is optional only when `protected_response_fields` is present. When provided, it must be a non-empty object
+  with concrete, non-null values the owner's resource must show after the action.
+- `protected_response_fields` is an optional list of up to 32 unique dotted JSON object paths. Each path must identify a
+  non-null scalar in the owner's pre-action resource snapshot. The same path is compared with the complete JSON response
+  returned to the non-owner. Array traversal is intentionally unsupported.
 
-The whole file is checked before any request is sent. Each action is then judged like a write, from the owner's record and
-never from the status code:
+The whole file is validated before any request is sent. Every declared action is sent at most once per accessor/resource
+attempt; the tool never replays a POST to confirm a result.
 
-- If the owner's record already shows every `expect` value before the request, the action is **not sent**. Its effect could
-  not be seen, so the result is UNDETERMINED.
-- Otherwise the action is sent once, with the non-owner's headers, and the owner's record is read. If the record now shows
-  every `expect` value, the action is **confirmed**, whatever status the target answered: a 403 or a 202 that changed the
-  record is still confirmed.
-- A success status with no change to the record is **no effect**: information, not a finding. Its advice names the `expect`
-  values to check.
-- A 202 with no change is UNDETERMINED, because the effect may come later. So is a 400 or 422 with no change. Any other
-  refusal is not a finding.
-- The second pass reads the owner's record again. The action is not sent again. If the record no longer shows the result,
-  the finding is UNDETERMINED (*did not reproduce*).
+For state-changing actions with `expect`:
+
+- If the owner's record already shows every `expect` value before the request, the action is not sent and the result is
+  UNDETERMINED.
+- Otherwise the action is sent once, and the owner's record is read. If it shows all expected values, the state change is
+  confirmed regardless of the POST status code.
+- A success status without the expected state change is informational, not a finding. A `202` without an observed
+  effect remains UNDETERMINED unless the action explicitly configures bounded `async_operation` tracking below.
+- The second pass reads the owner's record again; it never sends the POST a second time.
+
+
+For state-changing actions that return `202 Accepted`, an action may optionally configure bounded asynchronous
+operation tracking. The response must include a same-origin `Location` header for the operation resource; API Sentinel
+polls it using GET only, with a strict limit and explicit status vocabulary:
+
+```json
+{
+  "actions": [{
+    "name": "approve",
+    "url": "https://staging.example.com/orders/{id}/approve",
+    "body": {},
+    "expect": {"status": "approved"},
+    "async_operation": {
+      "status_field": "operation.state",
+      "pending_values": ["accepted", "running"],
+      "success_values": ["completed", "succeeded"],
+      "failure_values": ["failed", "rejected"],
+      "max_polls": 5,
+      "interval_seconds": 0.2
+    }
+  }]
+}
+```
+
+- `status_field` is a dotted JSON path in the operation status response.
+- The pending, success, and failure value lists are required, unique, and mutually exclusive.
+- `max_polls` is 1–10; `interval_seconds` is 0–2. Polls count against the normal request budget, pacing, and scan deadline.
+- Only same-origin `Location` targets without embedded credentials or fragments are followed, and `--allow-host` still applies.
+- Missing/unsafe `Location`, unknown or malformed status, partial responses, transport errors, and poll exhaustion remain
+  UNDETERMINED. Operation paths and query strings are redacted from request-trail entries.
+- A terminal operation status is not proof of the expected resource change. The owner's own read must still show the
+  configured `expect` values. The original POST is never replayed.
+
+For response-only checks with `protected_response_fields` and no `expect`:
+
+- The non-owner's single POST response is compared with the owner's pre-action snapshot at only the explicitly listed paths.
+- A matching non-null scalar is reported as a response-data-disclosure finding, regardless of whether the server returned
+  `2xx` or `403`; the status code does not erase data present in the response body.
+- The compared values and configured field paths are not written to findings or reports. The report records only counts
+  and the evidence type.
+- Partial, truncated, malformed, non-JSON, missing-path and non-scalar evidence is not treated as a match; incomplete
+  comparisons remain UNDETERMINED. A complete empty response has no response-field disclosure to report.
+- The POST is not repeated. Confidence is therefore capped by the normal calibration process; verify the endpoint
+  separately with a read-only check before making broader impact claims.
+- A response-only check does not establish whether the POST changed server state. Use `expect` as well when the action's
+  state change is part of the test, and run only against disposable authorized data.
 
 ```bash
 python3 api_sentinel.py --yes-i-am-authorized --allow-destructive \
@@ -510,17 +604,9 @@ python3 api_sentinel.py --yes-i-am-authorized --allow-destructive \
   --actions actions.json
 ```
 
-The demo API has no action endpoint, so this command is for a target that has one. The feature is tested in
-`tests/test_post_actions.py` and in the matrix (scenario `S27`).
-
-Limits of the judgement:
-
-- Only declared actions are tried. An undeclared POST is never sent.
-- The owner's record is the only evidence. A change made by someone else between the request and the read looks the same,
-  and the second read cannot tell the two apart.
-- The tool removes only the resource it created. An action that creates another resource leaves that one on the target,
-  and the tool does not report it. Run the stateful flow only on a disposable environment.
-- A declared action that returns data without changing the record cannot be judged.
+Only declared actions are tried; undeclared POST routes are never sent. Cleanup covers only the resource the tool itself
+created. An action that creates a separate resource may leave that resource behind, so use a disposable environment.
+Tests live in `tests/test_post_actions.py`; the state-change path is also covered by synthetic scenario `S27`.
 
 ## Ownership discovery (`--discover`)
 
@@ -535,7 +621,7 @@ Ownership is attributed conservatively:
 - an id that exactly one identity can see belongs to that identity (`listing`);
 - anything else is ambiguous and is **not tested**. The report lists those ids.
 
-Use `--id-field` when records are keyed by a field other than `id`, such as `book_title`. Discovered ids go through the same evidence rules as declared ids. A finding on a discovered id is capped at **medium** confidence, and its evidence says how the ownership was inferred. The report's `discovery` section shows what each listing gave.
+Use `--id-field` when records are keyed by a field other than `id`, such as `book_title`, or when the key is nested (for example `metadata.resource.key` or `/metadata/resource/key`). Dotted paths and JSON Pointers traverse JSON objects only; array indexes are intentionally not followed because array positions are unstable identifiers. Discovered ids go through the same evidence rules as declared ids. A finding on a discovered id is capped at **medium** confidence, and its evidence says how the ownership was inferred. The report's `discovery` section shows what each listing gave. If neither a resource identifier nor an owner field is present, an exact representation match is reported only as a path-bound candidate for review; it is not confirmed because public/shared access cannot be ruled out.
 
 ```bash
 python3 api_sentinel.py --yes-i-am-authorized --discover \
@@ -577,13 +663,25 @@ api-sentinel --graphql-schema schema.graphql --graphql-output graphql-schema-rep
 # Validate a saved query/mutation document against the schema
 api-sentinel --graphql-schema schema.graphql \
   --graphql-query operations.graphql --graphql-output graphql-report.json
+
+# Compare a new schema with the prior SDL/introspection snapshot
+api-sentinel --graphql-schema schema-current.graphql \
+  --graphql-baseline schema-previous.graphql --graphql-output graphql-compatibility.json
 ```
+
+With `--graphql-baseline`, API Sentinel also compares schema roots, types, object/interface/input fields, enum values,
+union members, field/argument type wrappers, and required-argument/input-field changes. Removed members and incompatible
+signature changes are marked as breaking review leads; additive enum values and union members remain review items because
+exhaustive clients may need updates. The direct CLI returns exit code `1` when a breaking GraphQL schema change is found,
+so the result can gate CI; additive/review-only changes do not fail the gate. The comparison is structural and does not
+prove that a deployed client is affected.
 
 This mode is **offline and static**: it does not send introspection requests, execute queries, use credentials or contact a
 GraphQL endpoint. References to `__schema` or `__type` in a query file are reported as references in that file, not proof
 that a live server permits introspection. Sensitive-looking field names and mutations are review notes, not vulnerability
-claims. The lightweight parser supports common SDL, introspection JSON, operations and fragments; advanced schema features
-should be checked with the GraphQL implementation's official validator as part of release review.
+claims. Baseline comparison includes directive definitions (locations, repeatability, and arguments), but applied
+directive behavior, resolver behavior, and every advanced schema feature are not evaluated; use the GraphQL
+implementation's official validator as part of release review.
 
 ## API Schema Intelligence (0.23.0)
 
@@ -602,19 +700,214 @@ api-sentinel --schema-audit openapi-current.json \
 ```
 
 Removed operations, parameters, response codes, schema components and schema properties are marked as breaking changes.
-New operations, parameters and properties are marked as non-breaking; parameter type changes are marked for review. A detected
-breaking change returns exit code `1` for CI gating. Structural errors return `2`. Static schema findings do not prove the
-runtime enforces authentication or authorization; verify those behaviors against an authorized test environment with the
-active scanner and a controlled identity set.
+The comparison also inspects nested and inline request/response schemas, enum/constraint changes, read-only/write-only markers,
+sensitivity annotations, authentication schemes, and effective per-operation security requirements. Weakened declared security
+requirements and explicit public overrides are reported separately as security regressions and return exit code `1` for CI gating.
+Ambiguous security-scheme replacements and changes that need interpretation remain review items rather than automatic regressions.
+Structural errors return `2`. Static schema findings do not prove runtime enforcement; verify deployed behavior in an authorized
+test environment with controlled identities. The generic `--ci-evaluate` command is for integrity-sealed active-scan reports;
+schema compatibility reports use their own counters and exit gate directly from `--schema-audit` (exit `1` for breaking
+changes or security regressions). Do not pass a specialized `--schema-output` file to `--ci-evaluate`.
 
-All four offline intelligence modes (GraphQL, API Schema, Authentication, and Authorization Deep Analysis) are independent of the active scanner. They cannot be combined in the same invocation with target URLs, credentials, or active-scan options, and do not require `--yes-i-am-authorized` because no target requests are made.
+Authorization-matrix policies and field-authorization catalogs can also be compared offline against saved policy snapshots:
+
+```bash
+api-sentinel --authz-audit authorization-current.json \
+  --authz-baseline authorization-previous.json --authz-output authz-drift.json
+
+api-sentinel --field-authz-audit fields-current.json \
+  --field-authz-baseline fields-previous.json --field-authz-output field-drift.json
+```
+
+These policy comparisons deliberately exclude runtime observations. Field-authorization comparisons also report principal and resource inventory changes; resource additions/removals remain review items because this document format does not express resource-specific field grants. The comparisons highlight added grants,
+principal lifecycle and role assignments, weaker field classifications, broader read/update role permissions, and removal of read-only restrictions.
+Adding a principal role that has declared action grants is marked as a potential security regression; role additions without action
+grants and role removals are review items. Resource ownership transfers, public-visibility changes, shared-principal additions, and
+organization moves are elevated only when the current model indicates that configured grants may expand access. Resource additions
+and removals, plus access reductions, remain review items. Changes are policy deltas, not proof that a deployed endpoint actually permits the access;
+review the evidence and verify against the authorized API.
+
+The offline intelligence modes (GraphQL, API Schema, Authentication, Authorization Deep Analysis, Field Authorization Intelligence,
+WebSocket Intelligence, Workflow Intelligence, and Central Intelligence) are independent of the active scanner. They cannot be combined in the same invocation with target URLs, credentials, or active-scan options, and do not require `--yes-i-am-authorized` because no target requests are made.
+
+## Central Intelligence (0.47.48)
+
+Central Intelligence runs multiple existing offline analyzers from one small JSON configuration, then creates a unified findings list and correlates findings only when the same explicit principal and resource identifiers appear in more than one engine. It orchestrates Authentication, Authorization Deep Analysis, Field Authorization, Workflow Intelligence, OpenAPI schema analysis, GraphQL schema/operation analysis, and WebSocket observation analysis, including optional authorization, field-authorization, workflow, and WebSocket policy-drift comparisons. It does not send requests or infer missing identities/resources. A correlation is a review lead, not proof of causation or a vulnerability. When `api_schema` is configured, the report also includes a bounded heuristic `resource_graph` in JSON and a review-only summary in HTML/SARIF. Its legacy `owns`/`scoped_by` labels describe nested path context only. Each relationship now carries path-local response-field corroboration; an exact match is only an ownership candidate, never verified ownership. These graph records never grant permissions, establish actual ownership, or create authorization findings.
+
+Create a configuration file (paths are resolved relative to that file):
+
+```json
+{
+  "version": 1,
+  "inputs": {
+    "authorization": "authorization-matrix.json",
+    "authorization_baseline": "authorization-baseline.json",
+    "field_authorization": "field-authorization.json",
+    "field_authorization_baseline": "field-authorization-baseline.json",
+    "workflow": "workflow-audit.json",
+    "workflow_baseline": "workflow-policy-baseline.json",
+    "authentication": "http-observation.json",
+    "api_schema": "openapi-current.json",
+    "api_schema_baseline": "openapi-baseline.json",
+    "graphql": "schema.graphql",
+    "graphql_query": "operations.graphql",
+    "graphql_baseline": "schema-baseline.graphql",
+    "websocket": "websocket-observations.json"
+  }
+}
+```
+
+Run all configured engines together:
+
+```bash
+python api_sentinel.py --central-audit central-intelligence.json \
+  --central-output central-report.json \
+  --central-html-output central-report.html \
+  --central-sarif-output central-report.sarif
+```
+
+Supported engine input keys are `authentication`, `authorization`, `field_authorization`, `workflow`, `api_schema`, `graphql`, and `websocket`. `authorization` accepts a local authorization matrix; optional `authorization_baseline` compares the current matrix against a prior policy snapshot and normalizes grant-bearing resource and principal changes into the central findings stream. `field_authorization` accepts a local field-policy/observation document; optional `field_authorization_baseline` compares field sensitivity, read/update role grants, read-only status, and principal/resource inventory changes, then adds security regressions and review changes to the unified findings stream with `protocol_scope: field-authorization-policy`. `workflow` accepts a local workflow policy/observation document; optional `workflow_baseline` compares declared states, transitions, role grants, state-field mapping, and idempotent-operation declarations with a prior policy snapshot. Newly added transitions and role grants are potential security regressions, removed transitions/roles are compatibility breaks, and metadata changes require review; results use `protocol_scope: workflow-policy`. `api_schema` accepts a local OpenAPI/Swagger JSON file (the static contract analyzer used for REST-style APIs); optional `api_schema_baseline` compares it with a previous schema and includes compatibility changes in the central findings stream. `graphql` accepts a local SDL or introspection JSON schema; optional `graphql_query` validates a local operation document, while `graphql_baseline` compares the current schema with a prior SDL/introspection snapshot and normalizes compatibility changes into central findings. `websocket` accepts the bounded local observation JSON used by WebSocket Intelligence; optional `websocket_baseline` compares its declared policy with a prior version-1 policy snapshot and normalizes breaking and security-regression changes into central findings. The auxiliary keys require their matching primary engine key. Include only the engines for which you have input files. The configuration is limited to 64 KiB, rejects duplicate/unknown keys, and accepts local file paths only. Central Intelligence is offline and cannot be combined with target scanning, credentials, or other analysis modes in the same invocation. The configuration version must be the integer `1` (floating-point `1.0` and other types are rejected). Central findings that supply contradictory aliases such as `resource` and `resource_id`, `operation` and `action`, or `role` and `roles` are marked with `context_warnings`; ambiguous dimensions are not used to correlate observations or attribute evidence. A supplied `test_run_id` must be a non-empty bounded string; malformed values are warned about and excluded from correlation rather than being treated as an absent run ID. Authorization, field-authorization, workflow, and WebSocket event observations can carry `test_run_id`, so matching principal/resource labels from different runs are not correlated. An omitted run ID remains the legacy unscoped context and is distinct from the explicit label `default`.
+
+Protocol and policy-drift findings retain their native source reference in the shared `location` field: OpenAPI JSON Pointers use `pointer`, GraphQL uses `field_path`, and WebSocket, workflow, and field-policy findings carry their validated policy location. OpenAPI, GraphQL, WebSocket, workflow, authorization, and field-authorization baseline changes are normalized into central findings with their compatibility or security-review impact. Engine summaries fall back to each analyzer's `finding_summary` or GraphQL `schema_summary` when a general `summary` is not present. Protocol-only findings do not get synthetic principal/resource labels, so they remain uncorrelated unless a source analyzer supplies those explicit identifiers.
+
+Central Integrity Receipts (0.47.66) add a detached reference for the Central Intelligence JSON report. Generate a JSON report and a separate receipt together with `--central-audit CONFIG --central-output central.json --central-receipt-output central.receipt.json`. Later, verify the pair offline using `--verify-central-receipt central.json --central-receipt central.receipt.json`.
+
+Receipt hardening (0.47.67) adds optional HMAC-SHA256 authentication. Create a keyed receipt by setting a secret environment variable with at least 32 UTF-8 bytes and adding `--central-receipt-hmac-env ENV_NAME` to receipt creation and verification. Example: `export API_SENTINEL_RECEIPT_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"`. Keep that key in a trusted secret store; do not put it in command-line arguments, reports, source control, or screenshots. Keyed receipts require the same key for later verification. V1 unkeyed receipts remain readable, but passing an HMAC environment variable does not upgrade them. HMAC authenticates possession of the shared secret only; it does not prove a person's identity or provide non-repudiation. In addition, the CLI now redacts central output first and then refreshes derived provenance checksums, so the detached receipt matches the exact redacted JSON written to disk. A receipt match does not imply the API is secure or that findings are correct.
+
+Central analysis treats malformed severity values as informational instead of allowing unexpected JSON types to interrupt correlation. Engine summary keys are filtered before deterministic ordering, oversized integer observations are omitted, and the CLI writes strict JSON (non-finite JSON numbers are not emitted). These checks protect the offline reporting boundary without changing the central report schema.
+
+Every newly generated Central Intelligence report now includes a `provenance_integrity` metadata-consistency summary. Missing or malformed provenance is counted and surfaced for review; it does not discard findings. This is not digital-signature verification, raw-row hash recomputation, or authorship authentication. Central Intelligence can export its unified report as JSON, HTML, and SARIF 2.1.0 in one offline invocation using `--central-output`, `--central-html-output`, and `--central-sarif-output`. The HTML report escapes untrusted text, redacts credential-like values, and shows engine/source-row references, protocol operation context, correlations, source-report hashes, and any available heuristic resource graph as review metadata. The SARIF export represents all normalized central findings as **review leads** with `requires_human_review: true`; severity maps to SARIF level but is not a verified vulnerability determination. SARIF omits principal/resource identifiers, and retains bounded protocol source context plus report-local source fingerprints when available. SHA-256 source fingerprints identify content snapshots; they are not signatures or proof of authorship. Each output is written atomically.
+
+State-diff evidence is checked at both the workflow input boundary and the central-report boundary. Each change kind must agree with its before/after value types (for example, `modified` requires matching types, while `type_changed` requires different non-missing types); whole-resource additions/removals must use the root pointer. This supplements path privacy, summary-count, and truncation checks. Paths naming common credential, contact, government-identity, financial, biometric, health-record, or signature fields are excluded; a diff that changes an excluded field is marked incomplete rather than publishing the field name or its value. This denylist is defense in depth, not a substitute for classifying application-specific sensitive fields in the source policy.
+Central evidence summaries accept only the core engine's four recheck outcomes: `reproduced`, `not_reproduced`, `not_rechecked`, and `second_pass_only`. Unrecognized or malformed values are omitted and counted in `evidence_summary.invalid_recheck_outcomes`; they are never presented as authoritative verification evidence.
+Central findings are also sanitized when `analyze_central_intelligence()` is called directly from Python, not only when the CLI writes a report. Credential assignments, authorization/bearer values, cookie headers, URL user-info, common self-identifying API-key formats, and compact JWTs are redacted in finding text. Context labels containing credential-like syntax are omitted from correlation rather than rewritten into a different identifier. A supplied invalid alias blocks fallback to its alternate name, including singular/plural role metadata; state-diff paths containing credential syntax are rejected. The CLI redactor remains an additional defense-in-depth layer.
+Evidence context groups use a single validated value from `roles` as the role dimension when no explicit `role` is present. Multiple roles remain ambiguous and are not expanded or assigned to a single-role context. Each group retains its source engine names and finding IDs. Authorization Deep Analysis and Field Authorization findings now include the validated role list declared for the affected principal, so Central Intelligence can preserve this context when it consumes real analyzer output. The role list is copied from the local policy document; it is not inferred from runtime traffic.
+Each unified finding includes `source_finding_index`, `source_report_sha256`, and `source_finding_sha256`. The top-level `source_reports` map records the matching source-engine report fingerprint and raw findings-row count, including malformed rows skipped during normalization. Both digests use deterministic, key-sorted JSON encoding: the report digest ties the index to the exact analyzer snapshot, while the row digest fingerprints the individual finding content independent of its position. Identical duplicate rows share a row digest and remain distinguished by engine, report digest, and index. These SHA-256 values are content-identity aids only; they are not digital signatures or proof of report origin, and they do not replace report-integrity validation or evidence custody controls. The row digest is preserved in JSON, HTML and SARIF output.
+Central findings also retain useful source-engine details when present: bounded/redacted `location` and `recommendation` text, validated field `sensitivity` labels (`public`, `internal`, `personal`, `sensitive`, `secret`), workflow `from_state`/`to_state`, and non-negative `observation_index`. Invalid optional details are omitted; invalid sensitivity adds `sensitivity_invalid` to `context_warnings`. These additions do not infer missing context or include raw field values.
+Observation consistency is reported conservatively: `consistent_observations` requires every explicit allow/deny observation in the correlation to have been compared in an exact matching context. When only some observations can be compared, the status remains `insufficient_comparable_evidence` and `coverage_status` is `partial`; a conflict among comparable observations remains `conflicting_observations` even when other observations lack context.
+
+## WebSocket Intelligence (0.34.0)
+
+WebSocket Intelligence analyzes a bounded local JSON capture containing handshake metadata and event-level authorization observations. It is a separate offline adapter: it does not establish connections, send frames, parse message payloads, or validate credentials. Only header presence is considered for the configured handshake-authentication check; raw credential values are not copied into findings.
+
+The input supports an explicit policy for allowed origins, required Origin/authentication headers, allowed subprotocols, maximum message size, and roles permitted for named client-to-server events. Server-to-client frames are not tested against the requesting client’s role. Message records contain metadata only (`direction`, `event`, `role`, `authorization`, and `size_bytes`) and may optionally include bounded `principal`, `resource` (or `resource_id`), `test_run_id`, and a normalized `operation`. When `operation` is omitted, the event name is used. These explicit identifiers let Central Intelligence correlate a WebSocket event with an authorization-matrix observation only when principal, resource, run, operation, and role match; field-less comparisons are limited to the Authorization and WebSocket engines and do not treat missing dimensions as wildcards. Raw payload fields are rejected. Recorded allow/deny results are treated as observations that require validation, not as independently reproduced proof.
+
+Example:
+
+```bash
+api-sentinel --websocket-audit examples/websocket-observations.json \
+  --websocket-output websocket-report.json
+```
+
+The endpoint field must be a sanitized `ws://` or `wss://` URL without embedded credentials, query strings, or fragments. The report retains only the endpoint host, not its path. See `examples/websocket-observations.json` for the input shape. For an offline RFC 6455 handshake check, the optional `handshake.request_headers` object can include the captured `Sec-WebSocket-Key`; when present with exactly one valid 16-byte nonce and a single response `Sec-WebSocket-Accept`, the analyzer recomputes the expected accept value and reports whether the pair matches. The response is also checked for a single syntactically valid selected subprotocol, even when no explicit allowlist is configured. When request headers are captured, the selected value must also match one of the client-offered `Sec-WebSocket-Protocol` tokens. If request headers are absent, the offer check stays unverified; if request headers are present but contain no offer, selecting a protocol is reported as a mismatch. Invalid offer syntax is reported separately. Raw protocol names, the request key, and the accept value are not copied into findings. Without a paired request key, the accept value remains an unverified observation; these checks do not establish server identity or prove that the capture came from a live endpoint.
+
+To compare the current declared policy with a prior policy snapshot, pass `--websocket-baseline`:
+
+```bash
+api-sentinel --websocket-audit examples/websocket-observations.json \
+  --websocket-baseline examples/websocket-policy-baseline.json \
+  --websocket-output websocket-policy-drift.json
+```
+
+The baseline is a version-1 JSON object containing only `schema_version` and `policy`. The comparison classifies stricter requirements and removed allowed roles/values as potential compatibility breaks, and classifies broadened Origin trust, newly permitted event roles, removed handshake requirements, and relaxed message-size limits as security regressions. Added subprotocols are non-breaking review items. The command exits with code `1` for compatibility breaks, security regressions, or findings from the current observation analysis. The comparison does not prove runtime server behavior or client impact. Central Intelligence can use the same policy baseline with `"websocket_baseline": "websocket-policy-baseline.json"` alongside its `"websocket"` input; drift rows then appear in the unified findings list with `protocol_scope: websocket-policy`.
+
+## Field Authorization Intelligence (0.33.0)
+
+Field Authorization Intelligence compares a declared field catalog and role policy with field-level observations from an authorized test. It evaluates **read** and **update** separately, identifies fields explicitly classified as personal/sensitive/secret, enforces declared read-only fields, and reports unexpected access or denials. It is offline and sends no requests.
+
+```bash
+api-sentinel --field-authz-audit examples/field-authorization.json \
+  --field-authz-output field-authorization-report.json
+```
+
+Each field uses a JSON Pointer path (for example `/profile/email`) and declares `sensitivity`, `read_roles`, `update_roles`, and optionally `read_only` and `redact_path`. Set `redact_path: true` when the field name itself must be hidden in Central Intelligence reports and state-diff evidence; this is distinct from the sensitivity of the field value. Central Intelligence honors the flag from both current and baseline catalogs, and compares changes to the flag as policy drift. Access is granted when at least one role assigned to the principal appears in the corresponding role list. A read-only field cannot declare update roles and is always denied for updates. The field catalog is explicit: the analyzer does not guess sensitivity from field names or inspect actual field values.
+
+Observations identify one principal, resource, action, field and outcome (`allow`, `deny`, or `unknown`). Each observation may also include an optional `test_run_id` (1–128 printable characters). The same principal/resource/action/field can be observed in separate runs; duplicate observations within one run are rejected. Each represented run receives its own complete expected matrix and coverage calculation, subject to the 100,000-check limit. An explicit ID of `default` is distinct from an omitted run ID. For `read`, `allow` means the field was actually disclosed; for `update`, `allow` means an authoritative re-read confirmed the change. `deny` must be based on evaluated non-disclosure or an evaluated rejection/unchanged state. An HTTP status code alone is not enough. Missing observations remain coverage gaps, not passes or findings. Any mismatch is a manual-review lead, not automatic proof of a vulnerability. Report output contains field paths and classifications only, never field values.
+
+The included example intentionally records an unauthorized personal-field disclosure and a change to a read-only field. The command returns exit code `1` when one or more unexpected allows are observed, otherwise `0`.
+
+## Workflow Intelligence and State-Diff Evidence (0.32.0)
+
+Workflow Intelligence evaluates recorded before/after resource states against an explicit workflow policy. A policy lists
+valid states, each allowed operation and transition, and the roles permitted to perform it. Observations record the
+resource, principal, role, operation, state before and after, and whether the operation was applied, denied, or could not
+be determined. An optional `test_run_id` isolates event sequences and evidence from separate test executions. An
+omitted run ID is the legacy unscoped run; an explicitly supplied `default` is a separate, named run.
+
+Offline workflow documents can also declare `idempotent_operations` as a list of operation names. Observations for
+those operations may include an `idempotency_key`. Repeated keys are correlated per principal, resource, and operation.
+A replay that records another state change is reported as a confirmed `workflow-idempotency-violation`; a replay with
+a complete state diff and no observed changes is recorded as `replay-no-observed-change`. Missing or incomplete
+evidence remains explicitly unverified. The raw idempotency key is not included in reports. This analysis does not
+verify external side effects or response equivalence, and the live stateful mode never repeats a write to test retries.
+
+```bash
+# Analyze the included example policy and recorded observations; write a JSON report
+api-sentinel --workflow-audit examples/workflow-audit.json \
+  --workflow-output workflow-report.json
+
+# Analyze the included idempotency replay example (offline; no request is sent)
+api-sentinel --workflow-audit examples/workflow-idempotency-audit.json \
+  --workflow-output workflow-idempotency-report.json
+```
+
+An operation recorded as applied is a confirmed policy violation when its transition is undeclared or its role is not
+permitted by the declared policy. A denied operation that changes state is only suspected and requires an authoritative
+re-read. Unknown outcomes and gaps in the recorded event sequence remain inconclusive. The command returns exit code `1`
+when it finds a confirmed policy violation, otherwise `0`.
+
+The `--workflow-audit` mode is **offline and non-destructive**: it reads only the supplied JSON file and never contacts
+an API, sends a request, or changes a resource. Its conclusions are conditional on the accuracy and completeness of the
+policy and observations; it does not discover business rules. The included example contains an intentionally
+unauthorized approval transition, so it should produce one confirmed finding.
+
+For an authorized stateful test, `--workflow-policy` connects the same analyzer to owner-side reads that the existing
+`--stateful` checks already perform. The policy must declare `state_field` (a dotted JSON object path, such as `status`
+or `data.order.status`), the allowed states, and the allowed operation/state/role transitions. Each non-owner identity
+in the identities file must declare one or more `roles`. Standard stateful writes are recorded by their HTTP method
+(`PATCH`, `PUT`, `DELETE`); named POST sub-actions use their action name from the `--actions` file. State is captured
+only from the resource owner's read before and after the operation. Missing state values or unchanged states without
+an authoritative denial remain inconclusive; HTTP status alone never proves a transition occurred.
+
+```bash
+# Live workflow analysis runs only as part of the explicitly destructive stateful test.
+# Replace the example host and tokens, and use a disposable test environment.
+api-sentinel --yes-i-am-authorized \
+  --url 'https://api.example.test/orders/{id}' \
+  --collection-url 'https://api.example.test/orders' \
+  --allow-host api.example.test \
+  --identities examples/workflow-identities.json \
+  --create-body '{"status":"pending"}' \
+  --actions examples/workflow-actions.json \
+  --stateful --allow-destructive \
+  --workflow-policy examples/workflow-live-policy.json \
+  --output workflow-scan-report.json
+```
+
+The workflow result is included in the normal JSON/HTML report and can cause exit code `1` when a confirmed policy
+violation is found. This mode does not add requests beyond the existing stateful flow. It only observes the state field
+through reads already performed by that flow. Verify that the configured field and role policy match the application.
+
+The same owner-side reads also feed a privacy-preserving state diff. The report lists changed JSON paths and the
+before/after value types, but does not copy raw field values. Common credential and personal-data fields (such as
+password, token, email, and phone fields) are excluded. Arrays are summarized as a single changed property, and large
+diffs are capped and marked incomplete. This evidence is descriptive; it does not independently establish that a
+change was unauthorized. The workflow policy remains the source of the authorization decision.
+
+Workflow role rules describe who may perform a named transition; they do not replace object ownership or assignment
+rules. The existing stateful authorization findings remain a separate check and may still require review when the
+application grants cross-owner permissions based on resource-specific assignments.
+
+The offline modes (GraphQL, API Schema, Authentication, Authorization Deep Analysis, Field Authorization Intelligence,
+WebSocket Intelligence, `--workflow-audit`, and Central Intelligence) are independent of the active scanner. They cannot be combined in the same invocation with target URLs, credentials, or
+active-scan options, and do not require `--yes-i-am-authorized` because no target requests are made. The separate
+`--workflow-policy` option is for authorized stateful scans only.
 
 ## Offline report validation and regression comparison (0.18.0–0.19.0)
 
 API Sentinel can validate an existing JSON report without contacting any target or requiring
 `--yes-i-am-authorized`. Schema checks recalculate the category/severity/confidence summaries from the
-findings instead of trusting the values already in the report. Schema 4 reports also include a SHA-256
-fingerprint for each finding and for the complete report.
+findings instead of trusting the values already in the report. Schema 4+ reports also include an unkeyed SHA-256 fingerprint for each complete finding and for the complete report. The per-finding digest covers all finding fields except its own integrity block; it is not an evidence-array-only hash.
 
 ```bash
 # Validate schema, summary consistency and integrity hashes
@@ -624,16 +917,22 @@ python3 api_sentinel.py --validate-report api-sentinel-report.json
 python3 api_sentinel.py --validate-report current.json --compare-report previous.json
 ```
 
-The comparison groups findings by check, method, endpoint, owner/accessor identities and resource ID, then
-reports **new**, **resolved**, **changed** and **unchanged** results. A newly appearing finding returns exit
-code `1` so CI can fail on a regression; a valid comparison with no new finding returns `0`. Invalid or
-unsupported reports return `2`. The input file is limited to 32 MiB, duplicate JSON keys and non-standard numeric
-values are rejected, and the validator makes no network requests.
+The comparison requires the same exact `target` value in both reports, then groups findings by check, method,
+endpoint, owner/accessor identities and resource ID. It reports **new**, **resolved**, **changed** and **unchanged**
+results. New findings, a transition into the `confirmed` category, or an increase in severity for a confirmed finding
+are treated as security regressions and return exit code `1`, allowing CI to fail. Evidence-only changes remain visible
+as changes but do not automatically fail the gate. Comparing different targets is refused with exit code `2` to avoid
+mixing environments. A valid comparison with no new finding or security regression returns `0`. Invalid or unsupported
+reports return `2`. The input file is limited to 32 MiB, duplicate JSON keys and non-standard numeric values are
+rejected, and the validator makes no network requests.
 
 The hashes are unkeyed integrity checks: they help detect accidental changes and edits where hashes were not
 recomputed, but they are **not digital signatures** and cannot prove the report's origin or prevent a determined
-editor from recalculating them. They are computed after environment-secret redaction. Schema 3 reports remain
-readable for backward compatibility, but the validator warns that they have no report-level integrity metadata.
+editor from recalculating them. They are computed after environment-secret redaction. The per-finding digest covers
+the complete finding except its own integrity block, not only the evidence array. HTML and Markdown label it as a
+finding-integrity digest. SARIF exports include report and finding digest references only when each digest verifies
+against the redacted source report; invalid references are omitted. Schema 3 reports remain readable for backward
+compatibility, but the validator warns that they have no report-level integrity metadata.
 
 ## False-positive controls and coverage intelligence (0.20.0–0.21.0)
 
@@ -696,24 +995,26 @@ and limitations. API-returned values are escaped before being placed in the Mark
 ### SARIF 2.1.0
 
 Contains **confirmed findings only**; undetermined and incomplete results are not code-scanning alerts. The tool version
-is in `tool.driver.version`. The artifact location is the identities file (or the report path when no identities file
-is given), and the endpoint is recorded as a logical location.
+is in `tool.driver.version`. The artifact location references the generated JSON report filename, while the endpoint
+is recorded as a logical location. The identities/secrets file is never used as the SARIF artifact location.
 
-The SARIF output includes confidence, the heuristic evidence score and calibration metadata in result properties. It
-was checked for its required structure, but has not been validated against the official schema or uploaded to GitHub
-code scanning from this environment.
+The SARIF output includes confidence, the heuristic evidence score and calibration metadata in result properties.
+Confirmed workflow-policy violations are included as SARIF results too; suspected and inconclusive workflow observations
+remain in JSON, HTML and Markdown for review. The artifact URI references the generated JSON report filename, never
+the identities/secrets file. SARIF structure is covered by local tests, but has not been validated against the official
+schema or uploaded to GitHub code scanning from this environment.
 
 ## Exit codes
 
 | Code | Meaning | What to do |
 |---:|---|---|
 | `0` | Clean: no confirmed finding at or above `--fail-on`, nothing undetermined, nothing incomplete. A confirmed finding below `--fail-on` leaves the exit code unchanged but stays in the report. | None. |
-| `1` | A confirmed BOLA finding at or above `--fail-on`; a breaking schema change; a new report finding versus a baseline; or an unexpected allow in `--authz-audit`. Offline mismatches are review leads, not confirmed vulnerabilities. | Validate the evidence and policy assumptions before treating it as a security issue. |
+| `1` | A confirmed authorization or workflow-policy finding at or above `--fail-on`; a breaking schema change; a new report finding versus a baseline; or an unexpected allow in `--authz-audit`. Offline mismatches are review leads, not confirmed vulnerabilities. | Validate the evidence and policy assumptions before treating it as a security issue. |
 | `2` | Configuration problem, refused operation, invalid saved report, or structural error in Authentication Intelligence input. | Fix the input. Offline analysis modes send nothing to a target. |
 | `3` | Incomplete: setup failed, an owner's own resource could not be read, or the request cap / total scan deadline stopped the run. A safety stop writes a partial report with `scan_aborted` and `request_safety`. | Review partial coverage and any `residue_or_unknown` cleanup result. Adjust the budget only when the authorized environment can safely handle it. This is not a pass. |
 | `4` | Transport failure: the target refused or reset the connection, or timed out. | Check the URL and the network. |
 | `5` | Internal error (a bug in this tool). The message says so; `--debug` shows the traceback. | Report it. |
-| `6` | Undetermined: nothing confirmed or incomplete, but some results need human review. This includes leaks that did not reproduce on the second pass. | Review the undetermined results. |
+| `6` | Undetermined: nothing confirmed or incomplete, but some results need human review. This includes leaks that did not reproduce on the second pass and suspected/inconclusive workflow observations. | Review the undetermined results. |
 
 `--fail-on none` reports without failing: confirmed findings then leave the exit code unchanged.
 
@@ -736,15 +1037,26 @@ repository before relying on it.
 ### CI quality gates (0.28.0)
 
 A saved report can be evaluated again without contacting the target. The CI evaluator first validates the report schema,
-summary consistency and SHA-256 integrity block, then applies a strict JSON policy. The default policy fails on High or
+summary consistency and SHA-256 integrity block, then applies a strict JSON policy. It includes confirmed workflow-policy
+violations stored in the report's `workflow_intelligence` section, and treats suspected, inconclusive and unexpected-denial
+workflow observations as human-review results when `fail_on_undetermined` is enabled. The default policy fails on High or
 Critical confirmed findings, undetermined results, incomplete checks and cleanup residue. A minimum access-pair
 coverage can be required explicitly:
 
 ```bash
-python3 api_sentinel.py --ci-evaluate api-sentinel-report.json \
+python3 api_sentinel.py --ci-evaluate api-sentinel-current.json \
+  --ci-baseline api-sentinel-previous.json \
   --ci-policy examples/ci/ci-policy.json \
   --ci-format github --ci-output "$GITHUB_STEP_SUMMARY"
 ```
+
+The optional `--ci-baseline` is validated independently and must have the exact same target as the current report.
+New findings and transitions to confirmed or higher confirmed severity fail the same CI gate; evidence-only changes remain
+visible but do not fail it automatically. Historical comparisons also report access-pair coverage changes. The optional
+`maximum_historical_coverage_drop_percentage_points` CI policy setting can fail the gate when coverage drops by more than
+the configured number of percentage points; setting it requires a baseline and fails closed when either report lacks
+comparable coverage. The comparison is bound to the current report content (excluding only wall-clock `generated_at` and
+normalizing finding-list order), and a stale or mismatched comparison is refused.
 
 Supported artifacts are GitHub Job Summary Markdown (`github`), GitLab Code Quality JSON (`gitlab`) and a machine-readable
 gate result (`json`). The GitLab artifact intentionally omits endpoint identifiers and evidence; inspect the protected
@@ -757,8 +1069,10 @@ secrets available to untrusted pull-request code.
 
 ### Performance and scalability (0.29.0)
 
-The read-only authorization matrix now deduplicates repeated resource IDs per owner before sending requests. Before a
-matrix starts, API Sentinel estimates distinct owner/resource/accessor comparisons and enforces `--max-matrix-checks`
+The read-only authorization matrix now deduplicates repeated resource IDs per owner before sending requests. Workload
+estimation consumes identity iterables incrementally rather than building a second list of all identities, keeping the
+estimator's additional memory bounded to one identity's resource set. Before a matrix starts, API Sentinel estimates
+distinct owner/resource/accessor comparisons and enforces `--max-matrix-checks`
 (default `10000`, hard maximum `1000000`). The estimate is a lower bound: URL variants and second-pass rechecks can add
 requests; `--max-requests`, `--rate-limit` and `--total-timeout` remain the hard network safety controls. Discovery is
 re-estimated after its bounded listing phase and before matrix requests begin.
@@ -786,6 +1100,7 @@ The unit suite uses pytest fixtures. The runner launches each test file in its o
 python3 tests/run_all.py --group false-positive
 python3 tests/run_all.py --group engine
 python3 tests/run_all.py --group authorization
+python3 tests/run_all.py --group central
 python3 tests/run_all.py --group response
 python3 tests/run_all.py --group outputs
 python3 tests/run_all.py --group intelligence
@@ -793,10 +1108,12 @@ python3 tests/run_all.py --group auth-intelligence
 python3 tests/run_all.py --group extensions
 python3 tests/run_all.py --group ci-performance
 python3 tests/run_all.py --group security-hardening
+python3 tests/run_all.py --group websocket
+python3 tests/run_all.py --group workflow
 python3 tests/authz_matrix/run_matrix.py --write
 ```
 
-Without `--group`, `tests/run_all.py` runs all ten unit groups (each test file in its own process) and then the synthetic matrix. The matrix is kept as a separate process because it starts local servers and nested CLI processes.
+Without `--group`, `tests/run_all.py` runs all thirteen unit groups (each test file in its own process) and then the synthetic matrix. The `central` group covers unified findings, cross-engine correlation, evidence context, source-report fingerprints, and malformed-metadata handling. The matrix is kept as a separate process because it starts local servers and nested CLI processes.
 
 The 0.26.0–0.27.0 release adds an explicit plugin interface and a loopback-only read-only report dashboard. The 0.24.0–0.25.0 release adds offline authentication posture review (OpenAPI schemes and saved HTTP observations), role/resource/action authorization policy comparison, matrix coverage accounting, secret-value redaction, and dedicated regression tests. The 0.22.0–0.23.0 release adds offline GraphQL SDL/introspection and operation analysis, OpenAPI structural/security-posture checks, compatibility comparison, and regression tests. The 0.20.0–0.21.0 release adds focused tests for dynamic-field normalization, high-similarity review downgrades,
 item-level list comparison, coverage gap accounting and schema 5 validation. Schema 3 and 4 reports remain readable.
@@ -839,6 +1156,7 @@ The current matrix records 66 TP, 92 TN, 0 FP, 0 FN, 9 UNDETERMINED, 12 UNDECIDA
 ## Architecture
 
 - `api_sentinel.py`: main CLI, scan engine, HTTP layer, identity handling, evidence rules, stateful flow and report builders.
+- `workflow_intelligence.py` and `state_diff_engine.py`: policy-based workflow analysis and privacy-preserving before/after resource comparison.
 - `graphql_intelligence.py`, `api_schema_intelligence.py`, `authentication_intelligence.py`, and
   `authorization_intelligence.py`: offline API-definition, authentication and authorization analysis.
 - `plugin_architecture.py`, `dashboard.py`, `ci_cd_integration.py`, and `performance_scalability.py`: extension,
@@ -886,6 +1204,8 @@ The current matrix records 66 TP, 92 TN, 0 FP, 0 FN, 9 UNDETERMINED, 12 UNDECIDA
   `--collection-url` and `--identities`.
 - **Exit 2 about the actions file** (for example "needs an 'expect' object" or "is not readable JSON"). The whole file is
   checked before any request, so nothing was sent. Fix the named action and re-run.
+- **HTTP 202 remains UNDETERMINED.** Add a valid `async_operation` policy to that declared state-changing action and
+  ensure the API returns a same-origin `Location` status resource. Cross-origin operation URLs are never contacted.
 - **"already shows the result ... No request was sent" (undetermined).** The owner's record had the `expect` values before
   the action. Choose an `expect` value that the new resource does not already have, and re-run.
 - **"but the owner's record did not change" (information).** The target accepted the request, but the record does not show
@@ -896,7 +1216,8 @@ The current matrix records 66 TP, 92 TN, 0 FP, 0 FN, 9 UNDETERMINED, 12 UNDECIDA
 - **Exit 2 with "declares no 'owns' resources".** Each identity that owns something needs an `owns` list, or run with `--discover` to take the ids from each identity's own listing.
 - **Exit 2 with "has no params.user_id".** A URL placeholder has no value for that identity. Add `params`.
 - **Exit 3 with "could not establish its own resource".** The owner cannot read its own resource: check the token and the
-  id. A truncated or unsupported-encoding response, or a text page that does not name the resource id, also prevents a baseline.
+  id. A truncated, partial-range (`206`/`Content-Range`), or unsupported-encoding response, or a text page that does not
+  name the resource id, also prevents a complete baseline.
 - **Exit 3 with "create ... did not create a resource".** The create endpoint must return a recognised id in its JSON body or a same-origin `Location` header identifying one direct child of the collection. A cross-origin or nested-action Location is rejected.
 - **Exit 4 with "failed: Connection refused".** Nothing is listening at that address.
 - **Exit 6.** Open the JSON report, find the `undetermined` entries and read their evidence.
@@ -909,7 +1230,11 @@ Authentication Intelligence runs offline against either an OpenAPI/Swagger JSON 
 JSON file. It reviews declared security schemes, operation-level security overrides, sensitive-looking operations with
 no effective security requirement, API keys placed in query parameters, legacy OAuth flows, and HTTP server URLs used
 alongside authentication schemes. A saved HTTP observation can also be used to review authentication-related cookie
-flags, credential-like query parameter names, cache policy hints, 401 challenge headers, and HSTS presence.
+flags, credential-like query parameter names, cache policy hints, 401 challenge headers, HSTS presence, and
+CORS response policy. When the capture includes an `Origin` request header, the analyzer records whether the response
+has a matching or wildcard `Access-Control-Allow-Origin`; it checks wildcard/credential compatibility and reviews
+`OPTIONS` preflight methods and requested headers. It also emits an informational `Vary: Origin` review signal when a
+captured origin matches but `Vary: Origin` is absent.
 
 ```bash
 # Static review of OpenAPI / Swagger
@@ -925,7 +1250,8 @@ For an HTTP observation, use this shape:
 {
   "request": {
     "url": "https://staging.example.test/account",
-    "headers": {"Authorization": "Bearer REDACTED"}
+    "method": "GET",
+    "headers": {"Authorization": "Bearer REDACTED", "Origin": "https://client.example.test"}
   },
   "response": {
     "status": 200,
@@ -938,16 +1264,19 @@ For an HTTP observation, use this shape:
 ```
 
 The analyzer reports only the recognized authorization scheme, JWT metadata-presence flags, cookie names, and
-sensitive query parameter names; it never includes credential, cookie, query parameter, or JWT claim values. For a
-Bearer JWT it parses the bounded header and claim objects to review the declared algorithm and the presence/type of
-`exp`, `iss`, and `aud`. It does **not** verify the signature, evaluate whether the token is currently valid, or prove
-that the server accepts it. Static findings are review signals, not proof that a live deployment is vulnerable, and
-no network requests are sent.
+sensitive query parameter names; it never includes credential, cookie, query parameter, JWT claim, or CORS origin
+values. CORS summary fields contain only classifications and counts. For a Bearer JWT it parses the bounded header
+and claim objects to review the declared algorithm and the presence/type of `exp`, `iss`, and `aud`. It does **not**
+verify the signature, evaluate whether the token is currently valid, or prove that the server accepts it. A single CORS
+observation cannot establish arbitrary-origin reflection, the complete allowlist, the browser's credentials mode, or
+actual data exposure. Static findings are review signals, not proof that a live deployment is vulnerable, and no
+network requests are sent.
 
 ## Authorization Deep Analysis (0.25.0)
 
 Authorization Deep Analysis compares an explicit role/resource/action policy with explicit observations from an
-authorized test. It generates the full expected matrix, reports observed unexpected allows and denies, marks unknown
+authorized test. Its offline policy-drift comparison also tracks resource identity, ownership, public visibility, sharing,
+and organization-scope changes between current and baseline policy snapshots. It generates the full expected matrix, reports observed unexpected allows and denies, marks unknown
 observations as undetermined, and reports untested combinations as coverage gaps rather than passes. It sends no
 requests. An HTTP status code alone is not an authorization outcome; record `allow`, `deny`, or `unknown` only after
 reviewing the response evidence.
@@ -964,17 +1293,21 @@ Matrix input example:
   "principals": [
     {"name": "alice", "roles": ["user"]},
     {"name": "bob", "roles": ["user"]},
-    {"name": "support", "roles": ["support"]}
+    {"name": "support", "roles": ["support"]},
+    {"name": "org-admin", "roles": ["org_admin"], "organizations": ["org-a"]}
   ],
   "resources": [
-    {"id": "order-1", "owner": "alice", "visibility": "private", "shared_with": ["bob"]}
+    {"id": "order-1", "owner": "alice", "organization": "org-a",
+     "visibility": "private", "shared_with": ["bob"]}
   ],
   "actions": ["read", "update", "delete", "export"],
   "policy": {
     "owner_actions": ["read", "update", "delete", "export"],
     "public_actions": ["read"],
     "shared_actions": ["read"],
-    "role_permissions": {"support": ["read", "export"]}
+    "role_permissions": {"support": ["read", "export"]},
+    "organization_admin_roles": ["org_admin"],
+    "organization_admin_actions": ["read", "update"]
   },
   "observations": [
     {"principal": "bob", "resource": "order-1", "action": "read", "outcome": "allow"},
@@ -984,11 +1317,18 @@ Matrix input example:
 ```
 
 `owner_actions` defaults to `read`; `public_actions` and `shared_actions` default to `read`; role permissions default to
-none. Permission grants are combined as an allow if any explicit owner, role, public, or shared rule grants the action.
+none. Permission grants are combined as an allow if any explicit owner, role, public, shared, or organization-admin rule
+grants the action. Organization administrator grants require `organization_admin_roles` and
+`organization_admin_actions`, plus a matching `organizations` membership on the principal and `organization` on the
+resource. Do not also place an organization-scoped administrator role in `role_permissions`, because those grants are
+global across resources. Each matrix row includes `grant_source` to explain the rule that produced its expected result.
 A mismatch is a review lead based on the supplied policy and observation, not automatic proof of exploitability. Role
 names and principal/resource identifiers are case-sensitive. Matrix expansion is capped at 100,000 combinations to
 protect the local analyzer from oversized inputs. All unobserved combinations remain visible in the matrix and reduce
-the coverage percentage.
+the coverage percentage. Each observation may include an optional `test_run_id` (1–128 printable characters). Repeated
+principal/resource/action observations are allowed across different run IDs and are evaluated in separate complete
+matrices; duplicates within the same run are rejected. An explicit ID of `default` is distinct from an observation
+that omits the run ID. The 100,000-combination limit applies after multiplying by the number of represented runs.
 
 
 ## Plugin Architecture (0.31.1)
@@ -1024,15 +1364,15 @@ CPU, address-space, file-size, core-dump and open-file limits.
 
 Before launching the worker, API Sentinel stages only the selected plugin distribution and its
 transitive declared dependencies into a private temporary directory. Distribution file inventories,
-dependency markers and version constraints are validated; unrelated packages from the host
+dependency markers and version constraints are validated. The selected distribution must also
+contain the importable module named by its own entry point; an entry point cannot redirect execution
+to the standard library or to a transitive dependency. Unrelated packages from the host
 `site-packages` are not copied or mounted. Staging is bounded to 20,000 files and 256 MiB and
 fails closed for missing metadata, missing/incompatible dependencies, unsafe paths, conflicts,
 or unavailable dependency-validation support. The `packaging` library is declared as a runtime
 dependency for this validation. The staged tree is mounted read-only inside the OS sandbox and
 discarded after execution. If a supported sandbox cannot start or staging fails, execution is
 refused; there is no unsandboxed fallback. Windows currently fails closed for third-party plugins.
-The legacy spelling `--allow-unsafe-plugins` is retained only as an alias for the sandboxed path;
-it no longer enables in-process execution. Listing installed plugins does not import them.
 The legacy spelling `--allow-unsafe-plugins` is retained only as an alias for the sandboxed path;
 it no longer enables in-process execution. Listing installed plugins does not import them.
 
@@ -1097,3 +1437,14 @@ Not implemented yet, and not claimed anywhere else in this document:
 ## License
 
 MIT. See `LICENSE`.
+
+## Bounded binary response intelligence (0.47.56)
+
+- Complete PDF responses receive bounded structural marker hints (page-object markers and selected active-content markers). These are review hints, not a PDF parser or a vulnerability verdict.
+- JPEG dimensions are read from a bounded header scan; pixels and EXIF metadata are not decoded.
+- ZIP/OpenXML responses are inspected through central-directory metadata only. Members are never extracted or decompressed, and filenames/member contents are never copied into reports.
+- Archive reports include only counts and declared-size/ratio hints, such as encrypted entries, duplicate names, unsafe member paths, and a coarse OpenXML container type. A suspicious expansion hint is a review lead, not proof of a zip bomb.
+- Partial, truncated, malformed, Zip64, oversized, or over-entry-limit inputs are left incomplete or unsupported.
+
+
+HMAC receipt verification can optionally pin the expected key slot with `--central-receipt-expected-key-id ID` alongside `--central-receipt-hmac-env ENV`.

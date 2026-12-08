@@ -393,3 +393,27 @@ def test_plan_only_rejects_multi_format_report_outputs_before_writing():
                                 "--markdown-output", str(output)])
     assert code == s.EXIT_CONFIG and "--plan-only writes a JSON plan only" in err
     assert not output.exists()
+
+
+def test_cli_authorization_policy_baseline_detects_new_grants(tmp_path):
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).parents[1]
+    base = {
+        "version": 1, "principals": [{"name": "support", "roles": ["support"]}],
+        "resources": [{"id": "r1", "owner": "support"}], "actions": ["read", "export"],
+        "policy": {"role_permissions": {"support": ["read"]}}, "observations": [],
+    }
+    current = json.loads(json.dumps(base))
+    current["policy"]["role_permissions"]["support"].append("export")
+    base_path, current_path, output = tmp_path / "base.json", tmp_path / "current.json", tmp_path / "result.json"
+    base_path.write_text(json.dumps(base), encoding="utf-8")
+    current_path.write_text(json.dumps(current), encoding="utf-8")
+    proc = subprocess.run([sys.executable, str(root / "api_sentinel.py"), "--authz-audit", str(current_path),
+                           "--authz-baseline", str(base_path), "--authz-output", str(output)],
+                          capture_output=True, text=True)
+    assert proc.returncode == 1
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["policy_drift"]["summary"]["security_regressions"] == 1

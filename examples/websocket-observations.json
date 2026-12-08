@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "endpoint": "wss://api.example.test/realtime",
+  "policy": {
+    "allowed_origins": ["https://app.example.test"],
+    "require_origin": true,
+    "require_auth_header": true,
+    "allowed_subprotocols": ["graphql-transport-ws"],
+    "max_message_bytes": 1048576,
+    "event_roles": {
+      "private.profile.read": ["admin", "support"]
+    }
+  },
+  "observations": [
+    {
+      "handshake": {
+        "status": 101,
+        "request_headers": {
+          "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Protocol": "graphql-transport-ws"
+        },
+        "headers": {
+          "Upgrade": "websocket",
+          "Connection": "Upgrade",
+          "Sec-WebSocket-Accept": "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+          "Origin": "https://app.example.test",
+          "Sec-WebSocket-Protocol": "graphql-transport-ws",
+          "Authorization": "Bearer REDACTED-DO-NOT-USE-A-REAL-TOKEN"
+        }
+      },
+      "messages": [
+        {
+          "direction": "client_to_server",
+          "event": "private.profile.read",
+          "role": "admin",
+          "principal": "demo-admin",
+          "resource": "profile-42",
+          "test_run_id": "demo-run-1",
+          "operation": "read-profile",
+          "authorization": "allowed",
+          "size_bytes": 128
+        },
+        {
+          "direction": "client_to_server",
+          "event": "private.profile.read",
+          "role": "guest",
+          "authorization": "denied",
+          "size_bytes": 96
+        }
+      ]
+    }
+  ]
+}

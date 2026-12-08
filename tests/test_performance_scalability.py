@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,6 +29,39 @@ def test_matrix_work_estimate_deduplicates_resource_ids():
         "first_pass_requests_lower_bound": 8,
         "second_pass_requests_lower_bound": 8,
     }
+
+
+
+
+def test_matrix_work_estimate_treats_string_owner_as_one_resource():
+    result = estimate_matrix_work([Identity("resource-123"), Identity(["other"])])
+    assert result["distinct_owned_resources"] == 2
+    assert result["cross_identity_checks_estimate"] == 2
+
+
+def test_matrix_work_estimate_rejects_non_iterable_owner_value():
+    with pytest.raises(ValueError, match="owns must be"):
+        estimate_matrix_work([Identity(42)])
+
+
+def test_matrix_work_estimate_streams_identity_generators_without_retaining_rows():
+    references = []
+
+    def identities():
+        for index in range(200):
+            # Once the consumer advances beyond the current row, prior rows should be
+            # released. A list(identities) implementation would keep all of them alive.
+            if len(references) > 1:
+                assert all(reference() is None for reference in references[:-1])
+            identity = Identity([str(index)])
+            references.append(weakref.ref(identity))
+            yield identity
+
+    result = estimate_matrix_work(identities())
+    assert result["identity_count"] == 200
+    assert result["distinct_owned_resources"] == 200
+    assert result["cross_identity_checks_estimate"] == 200 * 199
+    assert references[-1]() is None
 
 
 def test_matrix_budget_refuses_before_excessive_work():

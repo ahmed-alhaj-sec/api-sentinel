@@ -143,6 +143,75 @@ class _CreatedCancelled:
         return resp
 
 
+class _ResponseOnlyPreview:
+    """A POST preview returns the owner's protected profile value but does not mutate the resource."""
+
+    def __init__(self):
+        self.orders = {}
+        self.next_id = 8100
+        self.preview_posts = 0
+        self.responses = []
+
+    def __call__(self, req):
+        parts = parts_of(req)
+        user = user_of(req)
+        if not user:
+            return unauthorized()
+        if parts == ["orders"] and req.method == "POST":
+            oid = self.next_id
+            self.next_id += 1
+            order = {"id": oid, "user_id": user["id"], "item": "test", "total": 9.99,
+                     "profile": {"email": "owner-private@example.test"}}
+            self.orders[oid] = order
+            return Resp(201, dict(order))
+        if len(parts) == 2 and parts[0] == "orders" and parts[1].isdigit() and req.method == "GET":
+            order = self.orders.get(int(parts[1]))
+            return Resp(200, dict(order)) if order else not_found()
+        if len(parts) == 3 and parts[0] == "orders" and parts[2] == "preview" and req.method == "POST":
+            self.preview_posts += 1
+            order = self.orders.get(int(parts[1]))
+            if order is None:
+                return not_found()
+            response = {"profile": {"email": order["profile"]["email"]}}
+            self.responses.append(response)
+            # The fixture deliberately answers 403 while carrying the protected data.
+            return Resp(403, response)
+        if len(parts) == 2 and parts[0] == "orders" and parts[1].isdigit() and req.method == "DELETE":
+            self.orders.pop(int(parts[1]), None)
+            return Resp(204)
+        return not_found()
+
+
+class _ResponseOnlyDifferentValue(_ResponseOnlyPreview):
+    def __call__(self, req):
+        parts = parts_of(req)
+        if len(parts) == 3 and parts[0] == "orders" and parts[2] == "preview" and req.method == "POST":
+            self.preview_posts += 1
+            response = {"profile": {"email": "not-the-owner-value@example.test"}}
+            self.responses.append(response)
+            return Resp(200, response)
+        return super().__call__(req)
+
+
+class _ResponseOnlyEmpty(_ResponseOnlyPreview):
+    def __call__(self, req):
+        parts = parts_of(req)
+        if len(parts) == 3 and parts[0] == "orders" and parts[2] == "preview" and req.method == "POST":
+            self.preview_posts += 1
+            return Resp(204)
+        return super().__call__(req)
+
+
+class _ResponseOnlyPartial(_ResponseOnlyPreview):
+    def __call__(self, req):
+        parts = parts_of(req)
+        if len(parts) == 3 and parts[0] == "orders" and parts[2] == "preview" and req.method == "POST":
+            self.preview_posts += 1
+            response = {"profile": {"email": "owner-private@example.test"}}
+            return Resp(206, response, headers={"Content-Range": "bytes 0-20/80"})
+        return super().__call__(req)
+
+
 class _ParentOnlyChecks:
     """/users/{uid}/orders. The caller must be user uid, but nothing checks that an order inside the path belongs to the
     caller. The owner's own requests succeed, so the owner reads and the cleanup work. Counts every cancel request."""
@@ -210,6 +279,29 @@ REFUSED = {
     "an empty expect": {"actions": [{"name": "cancel", "url": URL, "expect": {}}]},
     "a null expected value": {"actions": [{"name": "cancel", "url": URL, "expect": {"status": None}}]},
 }
+
+
+def test_response_only_post_action_loads_with_protected_response_fields_and_without_expect():
+    found = _loads({"actions": [{"name": "preview", "url": URL, "protected_response_fields": ["profile.email"]}]})
+    assert len(found) == 1
+    assert found[0].expect == {}
+    assert found[0].protected_response_fields == ("profile.email",)
+
+
+def test_the_loader_refuses_unsafe_or_empty_response_field_configuration():
+    invalid = [
+        {"name": "preview", "url": URL, "protected_response_fields": "profile.email", "expect": EXPECT},
+        {"name": "preview", "url": URL, "protected_response_fields": ["profile..email"], "expect": EXPECT},
+        {"name": "preview", "url": URL, "protected_response_fields": ["profile.email", "profile.email"], "expect": EXPECT},
+        {"name": "preview", "url": URL, "protected_response_fields": ["profile.email", None], "expect": EXPECT},
+        {"name": "preview", "url": URL, "protected_response_fields": []},
+    ]
+    for item in invalid:
+        try:
+            _loads({"actions": [item]})
+        except s.ConfigError:
+            continue
+        raise AssertionError(f"accepted invalid response-field configuration: {item!r}")
 
 
 def test_the_loader_refuses_every_document_it_cannot_run():
@@ -283,6 +375,42 @@ def test_a_success_status_without_an_effect_is_no_effect_and_its_advice_names_th
     assert no_effect[0].details["action"] == "cancel"
     assert "'expect'" in no_effect[0].recommendation, no_effect[0].recommendation
     assert not [f for f in found if f.check in s.BOLA_CHECKS], found
+
+
+def test_response_only_post_action_detects_protected_data_even_when_status_is_403_without_replaying_post():
+    app = _ResponseOnlyPreview()
+    with Fixture(app) as fx:
+        action = s.PostAction("preview", fx.base + "/orders/{id}/preview", {}, {}, ("profile.email",))
+        found = s.run_stateful_flow(
+            fx.base + "/orders", fx.base + ORDERS, [_alice(), _bob()], {"item": "test", "total": 9.99}, 5,
+            allow_destructive=True, owner_fields=OWN, actions=[action],
+        )
+    disclosure = _select(found, check="stateful-authorization-boundary", method="POST")
+    assert len(disclosure) == 1, found
+    assert disclosure[0].status == "confirmed"
+    assert disclosure[0].details["evidence_kind"] == "response_data_disclosure"
+    assert disclosure[0].details["protected_response_fields_matched"] == 1
+    assert disclosure[0].details["post_replayed"] is False
+    assert app.preview_posts == 1, "the potentially state-changing POST must be sent once only"
+    serialized = json.dumps([finding.__dict__ for finding in found])
+    assert "owner-private@example.test" not in serialized
+    assert "profile.email" not in serialized
+    calibrated = s._calibrate_finding(disclosure[0])
+    assert calibrated.details["calibration"]["impact_basis"] == "cross_identity_response_data_disclosure"
+
+
+def test_response_only_post_action_does_not_flag_a_different_value_and_does_not_infer_state_effects():
+    app = _ResponseOnlyDifferentValue()
+    with Fixture(app) as fx:
+        action = s.PostAction("preview", fx.base + "/orders/{id}/preview", {}, {}, ("profile.email",))
+        found = s.run_stateful_flow(
+            fx.base + "/orders", fx.base + ORDERS, [_alice(), _bob()], {"item": "test", "total": 9.99}, 5,
+            allow_destructive=True, owner_fields=OWN, actions=[action],
+        )
+    assert not _select(found, check="stateful-authorization-boundary", method="POST"), found
+    info = _select(found, check="stateful-no-effect", method="POST")
+    assert len(info) == 1 and info[0].status == "no_effect", found
+    assert app.preview_posts == 1
 
 
 def test_an_action_applied_but_answered_403_or_202_is_confirmed_because_the_record_shows_it():
@@ -421,6 +549,72 @@ def test_the_command_line_reports_a_confirmed_action_by_name_and_exits_one():
     assert data["summary"]["confirmed"] == 1
 
 
+def test_response_only_empty_204_has_no_disclosure_and_is_not_mislabeled_incomplete():
+    app = _ResponseOnlyEmpty()
+    with Fixture(app) as fx:
+        action = s.PostAction("preview", fx.base + "/orders/{id}/preview", {}, {}, ("profile.email",))
+        found = s.run_stateful_flow(
+            fx.base + "/orders", fx.base + ORDERS, [_alice(), _bob()], {"item": "test", "total": 9.99}, 5,
+            allow_destructive=True, owner_fields=OWN, actions=[action],
+        )
+    info = _select(found, check="stateful-no-effect", method="POST")
+    assert len(info) == 1 and info[0].status == "no_effect", found
+    assert not _select(found, check="authorization-undetermined", method="POST"), found
+    assert app.preview_posts == 1
+
+
+def test_response_only_partial_206_is_inconclusive_even_when_the_body_contains_a_matching_value():
+    app = _ResponseOnlyPartial()
+    with Fixture(app) as fx:
+        action = s.PostAction("preview", fx.base + "/orders/{id}/preview", {}, {}, ("profile.email",))
+        found = s.run_stateful_flow(
+            fx.base + "/orders", fx.base + ORDERS, [_alice(), _bob()], {"item": "test", "total": 9.99}, 5,
+            allow_destructive=True, owner_fields=OWN, actions=[action],
+        )
+    assert not _select(found, check="stateful-authorization-boundary", method="POST"), found
+    uncertain = _select(found, check="authorization-undetermined", method="POST")
+    assert len(uncertain) == 1 and uncertain[0].status == "needs_input", found
+    assert app.preview_posts == 1
+
+
+def test_response_only_missing_owner_baseline_path_is_inconclusive_not_a_guess():
+    app = _ResponseOnlyPreview()
+    with Fixture(app) as fx:
+        action = s.PostAction("preview", fx.base + "/orders/{id}/preview", {}, {}, ("profile.mobile",))
+        found = s.run_stateful_flow(
+            fx.base + "/orders", fx.base + ORDERS, [_alice(), _bob()], {"item": "test", "total": 9.99}, 5,
+            allow_destructive=True, owner_fields=OWN, actions=[action],
+        )
+    assert not _select(found, check="stateful-authorization-boundary", method="POST"), found
+    uncertain = _select(found, check="authorization-undetermined", method="POST")
+    assert len(uncertain) == 1 and uncertain[0].status == "needs_input", found
+    assert app.preview_posts == 1
+
+
+def test_the_command_line_reports_a_response_only_post_disclosure_without_logging_the_value(tmp_path):
+    identities = _write(tmp_path, "identities.json", {"identities": [BARE_ALICE, BARE_BOB]})
+    report = tmp_path / "response-only.json"
+    app = _ResponseOnlyPreview()
+    with Fixture(app) as fx:
+        actions = _write(tmp_path, "actions.json", {"actions": [{
+            "name": "preview",
+            "url": fx.base + "/orders/{id}/preview",
+            "protected_response_fields": ["profile.email"],
+        }]})
+        code, output, error = run_cli(_stateful_argv(
+            fx, identities, str(report), "--actions", actions,
+        ))
+    assert code == s.EXIT_POLICY, (code, output, error)
+    data = json.loads(report.read_text(encoding="utf-8"))
+    findings = [item for item in data["findings"] if item["details"].get("evidence_kind") == "response_data_disclosure"]
+    assert len(findings) == 1, data["findings"]
+    assert findings[0]["details"]["post_replayed"] is False
+    rendered = report.read_text(encoding="utf-8")
+    assert "owner-private@example.test" not in rendered
+    assert "profile.email" not in rendered
+    assert app.preview_posts == 1
+
+
 def test_a_bad_actions_file_is_a_configuration_error_and_nothing_is_sent():
     with tempfile.TemporaryDirectory() as td:
         ids = _write(td, "identities.json", {"identities": [BARE_ALICE, BARE_BOB]})
@@ -431,3 +625,187 @@ def test_a_bad_actions_file_is_a_configuration_error_and_nothing_is_sent():
             code, _, err = run_cli(_stateful_argv(fx, ids, str(Path(td) / "report.json"), "--actions", acts))
     assert code == s.EXIT_CONFIG and "'expect'" in err, (code, err)
     assert app.seen == [], app.seen
+
+# --- bounded HTTP 202 operation tracking -------------------------------------------------
+
+_ASYNC_POLICY = {
+    "status_field": "operation.state",
+    "pending_values": ["accepted", "running"],
+    "success_values": ["completed", "succeeded"],
+    "failure_values": ["failed", "rejected"],
+    "max_polls": 4,
+    "interval_seconds": 0,
+}
+
+
+class _AsyncCancel:
+    """A local disposable API: POST is accepted once; the operation GETs advance its state."""
+
+    def __init__(self, mode="complete", location_kind="same"):
+        self.inner = OrdersApp()
+        self.mode = mode
+        self.location_kind = location_kind
+        self.posts = 0
+        self.polls = 0
+        self.operation_resource = None
+
+    def __call__(self, req):
+        parts = parts_of(req)
+        if req.method == "POST" and len(parts) == 3 and parts[0] == "orders" and parts[2] == "cancel":
+            self.posts += 1
+            oid = int(parts[1])
+            if self.location_kind == "missing":
+                return Resp(202, {"accepted": True})
+            if self.location_kind == "external":
+                return Resp(202, {"accepted": True}, headers={"Location": "https://example.invalid/operation/1"})
+            return Resp(202, {"accepted": True}, headers={"Location": f"/operations/{oid}?opaque=do-not-log"})
+        if req.method == "GET" and len(parts) == 2 and parts[0] == "operations":
+            self.polls += 1
+            oid = int(parts[1])
+            if self.mode == "pending":
+                return Resp(202, {"operation": {"state": "running"}})
+            if self.mode == "failed":
+                return Resp(200, {"operation": {"state": "failed"}})
+            if self.mode == "unknown":
+                return Resp(200, {"operation": {"state": "mystery"}})
+            if self.mode == "malformed":
+                return Resp(200, "not-json", content_type="application/json")
+            if self.polls == 1:
+                return Resp(200, {"operation": {"state": "accepted"}})
+            self.inner.orders[oid]["status"] = "cancelled"
+            return Resp(200, {"operation": {"state": "completed"}})
+        return self.inner(req)
+
+
+def _async_action(fx, *, policy=None):
+    return s.PostAction("cancel", fx.base + "/orders/{id}/cancel", {}, dict(EXPECT), (),
+                        s._load_async_operation_policy(policy or _ASYNC_POLICY, "cancel"))
+
+
+def test_async_operation_waits_for_terminal_success_then_verifies_owner_state_once():
+    app = _AsyncCancel("complete")
+    with Fixture(app) as fx:
+        found = _run_flow(fx, [_async_action(fx)])
+    hits = _select(found, check="stateful-authorization-boundary", method="POST")
+    assert len(hits) == 1, found
+    assert hits[0].status in ("confirmed", "needs_manual_confirmation")
+    assert hits[0].details["async_operation"] == {
+        "outcome": "completed", "polls": 2, "post_replayed": False,
+    }
+    assert app.posts == 1 and app.polls == 2
+    assert not [item for item in found if item.status == "residue"]
+
+
+def test_async_operation_pending_timeout_is_undetermined_and_bounded():
+    app = _AsyncCancel("pending")
+    policy = {**_ASYNC_POLICY, "max_polls": 2}
+    with Fixture(app) as fx:
+        found = _run_flow(fx, [_async_action(fx, policy=policy)])
+    uncertain = _select(found, check="authorization-undetermined", method="POST")
+    assert len(uncertain) == 1 and uncertain[0].status == "needs_input", found
+    assert app.posts == 1 and app.polls == 2
+    assert "pending_timeout" in uncertain[0].evidence[0]
+
+
+def test_async_operation_terminal_failure_is_not_reported_as_a_confirmed_write():
+    app = _AsyncCancel("failed")
+    with Fixture(app) as fx:
+        found = _run_flow(fx, [_async_action(fx)])
+    assert not _select(found, check="stateful-authorization-boundary", method="POST"), found
+    assert len(_select(found, check="authorization-undetermined", method="POST")) == 1
+    assert app.posts == 1 and app.polls == 1
+
+
+def test_async_operation_missing_or_external_location_never_triggers_a_poll():
+    for kind in ("missing", "external"):
+        app = _AsyncCancel("complete", location_kind=kind)
+        with Fixture(app) as fx:
+            found = _run_flow(fx, [_async_action(fx)])
+        uncertain = _select(found, check="authorization-undetermined", method="POST")
+        assert len(uncertain) == 1, (kind, found)
+        assert app.posts == 1 and app.polls == 0, (kind, app.posts, app.polls)
+
+
+def test_async_operation_unknown_or_malformed_status_is_inconclusive():
+    for mode in ("unknown", "malformed"):
+        app = _AsyncCancel(mode)
+        with Fixture(app) as fx:
+            found = _run_flow(fx, [_async_action(fx)])
+        uncertain = _select(found, check="authorization-undetermined", method="POST")
+        assert len(uncertain) == 1, (mode, found)
+        assert app.posts == 1 and app.polls == 1
+
+
+def test_async_poll_trail_redacts_location_query_string():
+    app = _AsyncCancel("pending")
+    with Fixture(app) as fx:
+        trail = []
+        action = _async_action(fx, policy={**_ASYNC_POLICY, "max_polls": 1})
+        found = s.run_stateful_flow(
+            fx.base + "/orders", fx.base + ORDERS, [_alice(), _bob()],
+            {"item": "test", "total": 9.99}, 5, allow_destructive=True,
+            owner_fields=OWN, actions=[action], log=trail,
+        )
+    poll_entries = [item for item in trail if item.get("kind") == "async_poll"]
+    assert len(poll_entries) == 1
+    assert "opaque" not in poll_entries[0]["url"] and "do-not-log" not in poll_entries[0]["url"]
+    assert "operations/" not in poll_entries[0]["url"]
+    assert "redacted-operation-resource" in poll_entries[0]["url"]
+    assert app.posts == 1 and app.polls == 1
+
+
+def test_async_operation_configuration_is_strict_and_bounded():
+    valid = {"actions": [{"name": "cancel", "url": URL, "expect": EXPECT,
+                          "async_operation": _ASYNC_POLICY}]}
+    loaded = _loads(valid)
+    assert loaded[0].async_operation.status_field == "operation.state"
+    assert loaded[0].async_operation.max_polls == 4
+
+    invalid_policies = [
+        {**_ASYNC_POLICY, "max_polls": 11},
+        {**_ASYNC_POLICY, "max_polls": True},
+        {**_ASYNC_POLICY, "interval_seconds": 2.1},
+        {**_ASYNC_POLICY, "status_field": "operation..state"},
+        {**_ASYNC_POLICY, "success_values": ["accepted"]},
+        {**_ASYNC_POLICY, "pending_values": []},
+        {**_ASYNC_POLICY, "extra": "ignored"},
+    ]
+    for policy in invalid_policies:
+        try:
+            _loads({"actions": [{"name": "cancel", "url": URL, "expect": EXPECT,
+                                  "async_operation": policy}]})
+        except s.ConfigError:
+            continue
+        raise AssertionError(f"accepted invalid async operation policy: {policy!r}")
+    try:
+        _loads({"actions": [{"name": "preview", "url": URL,
+                              "protected_response_fields": ["profile.email"],
+                              "async_operation": _ASYNC_POLICY}]})
+    except s.ConfigError:
+        pass
+    else:
+        raise AssertionError("async_operation without an expected owner-side state must be rejected")
+
+
+def test_cli_tracks_a_202_operation_without_replaying_post_or_logging_location_query(tmp_path):
+    identities = _write(tmp_path, "identities.json", {"identities": [BARE_ALICE, BARE_BOB]})
+    report = tmp_path / "async-operation.json"
+    app = _AsyncCancel("complete")
+    with Fixture(app) as fx:
+        actions = _write(tmp_path, "actions.json", {"actions": [{
+            "name": "cancel",
+            "url": fx.base + "/orders/{id}/cancel",
+            "expect": dict(EXPECT),
+            "async_operation": _ASYNC_POLICY,
+        }]})
+        code, output, error = run_cli(_stateful_argv(fx, identities, str(report), "--actions", actions))
+    assert code == s.EXIT_POLICY, (code, output, error)
+    data = json.loads(report.read_text(encoding="utf-8"))
+    findings = [item for item in data["findings"] if item["method"] == "POST"
+                and item.get("details", {}).get("async_operation")]
+    assert len(findings) == 1, data["findings"]
+    assert findings[0]["details"]["async_operation"] == {
+        "outcome": "completed", "polls": 2, "post_replayed": False,
+    }
+    assert app.posts == 1 and app.polls == 2
+    assert "opaque" not in json.dumps(data) and "do-not-log" not in json.dumps(data)

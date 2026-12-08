@@ -202,3 +202,22 @@ def test_redirect_cannot_bypass_the_global_hard_request_cap():
             assert s._REQUEST_BUDGET.summary()["requests_sent"] == 1
         finally:
             s._REQUEST_BUDGET = None
+
+
+def test_request_rejects_non_bytes_body_before_network_io():
+    try:
+        s.request("POST", "http://127.0.0.1:1/items", data="not-bytes")
+    except s.ConfigError as exc:
+        assert "must be bytes or None" in str(exc)
+    else:
+        raise AssertionError("non-bytes request body should be rejected")
+
+
+def test_request_rejects_oversized_body_before_network_io():
+    oversized = b"x" * (s.MAX_REQUEST_BODY_BYTES + 1)
+    try:
+        s.request("POST", "http://127.0.0.1:1/items", data=oversized)
+    except s.ConfigError as exc:
+        assert "request body exceeds the hard limit" in str(exc)
+    else:
+        raise AssertionError("oversized request body should be rejected")

@@ -60,6 +60,21 @@ def _named_type_ref(node: Any) -> str | None:
     return None
 
 
+def _type_ref_signature(node: Any, depth: int = 0) -> str | None:
+    """Return the complete GraphQL type wrapper, e.g. [User!]!."""
+    if depth > 64 or not isinstance(node, dict):
+        return None
+    kind = node.get("kind")
+    if kind == "NON_NULL":
+        inner = _type_ref_signature(node.get("ofType"), depth + 1)
+        return f"{inner}!" if inner else None
+    if kind == "LIST":
+        inner = _type_ref_signature(node.get("ofType"), depth + 1)
+        return f"[{inner}]" if inner else None
+    name = node.get("name")
+    return str(name) if isinstance(name, str) and name else None
+
+
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -84,8 +99,10 @@ def _introspection_schema(doc: Any) -> dict[str, Any] | None:
         if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
             continue
         name = raw["name"]
+        kind = str(raw.get("kind", "UNKNOWN")).upper()
         fields: dict[str, Any] = {}
-        for field in raw.get("fields") or []:
+        raw_fields = raw.get("inputFields") if kind == "INPUT_OBJECT" else raw.get("fields")
+        for field in raw_fields or []:
             if not isinstance(field, dict) or not isinstance(field.get("name"), str):
                 continue
             args: dict[str, Any] = {}
@@ -94,11 +111,50 @@ def _introspection_schema(doc: Any) -> dict[str, Any] | None:
                     arg_type = _named_type_ref(arg.get("type"))
                     args[arg["name"]] = {
                         "type": arg_type,
+                        "type_signature": _type_ref_signature(arg.get("type")),
                         "required": bool(isinstance(arg.get("type"), dict) and arg["type"].get("kind") == "NON_NULL" and arg.get("defaultValue") is None),
                     }
             type_ref = _named_type_ref(field.get("type"))
-            fields[field["name"]] = {"type": type_ref, "args": args}
-        types[name] = {"kind": str(raw.get("kind", "UNKNOWN")).upper(), "fields": fields}
+            fields[field["name"]] = {
+                "type": type_ref,
+                "type_signature": _type_ref_signature(field.get("type")),
+                "required": bool(kind == "INPUT_OBJECT" and isinstance(field.get("type"), dict)
+                                  and field["type"].get("kind") == "NON_NULL"
+                                  and field.get("defaultValue") is None),
+                "args": args,
+            }
+        enum_values = sorted(
+            field["name"] for field in (raw.get("enumValues") or [])
+            if isinstance(field, dict) and isinstance(field.get("name"), str))
+        members = sorted(
+            field["name"] for field in (raw.get("possibleTypes") or [])
+            if isinstance(field, dict) and isinstance(field.get("name"), str))
+        types[name] = {"kind": kind, "fields": fields,
+                       "enum_values": enum_values, "members": members}
+    directives: dict[str, Any] = {}
+    raw_directives = schema.get("directives")
+    directives_complete = isinstance(raw_directives, list)
+    if raw_directives is not None and not isinstance(raw_directives, list):
+        raise ValueError("GraphQL introspection __schema.directives must be an array")
+    for raw in raw_directives or []:
+        if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
+            continue
+        args: dict[str, Any] = {}
+        for arg in raw.get("args") or []:
+            if isinstance(arg, dict) and isinstance(arg.get("name"), str):
+                args[arg["name"]] = {
+                    "type": _named_type_ref(arg.get("type")),
+                    "type_signature": _type_ref_signature(arg.get("type")),
+                    "required": bool(isinstance(arg.get("type"), dict)
+                                      and arg["type"].get("kind") == "NON_NULL"
+                                      and arg.get("defaultValue") is None),
+                }
+        directives[raw["name"]] = {
+            "args": args,
+            "locations": sorted(str(item) for item in (raw.get("locations") or [])
+                                 if isinstance(item, str)),
+            "repeatable": raw.get("isRepeatable") is True,
+        }
     roots = {}
     for key, target in (("query", "queryType"), ("mutation", "mutationType"), ("subscription", "subscriptionType")):
         value = schema.get(target)
@@ -106,7 +162,8 @@ def _introspection_schema(doc: Any) -> dict[str, Any] | None:
             roots[key] = str(value["name"])
     if not roots:
         raise ValueError("GraphQL introspection document has no query root type")
-    return {"types": types, "roots": roots, "format": "introspection-json"}
+    return {"types": types, "roots": roots, "directives": directives,
+            "directives_complete": directives_complete, "format": "introspection-json"}
 
 
 class _SDLParser:
@@ -114,6 +171,7 @@ class _SDLParser:
         self.t = _tokens(source)
         self.i = 0
         self.types: dict[str, Any] = {}
+        self.directives: dict[str, Any] = {}
         self.roots = {"query": "Query", "mutation": "Mutation", "subscription": "Subscription"}
 
     def peek(self, value: str | None = None) -> bool:
@@ -151,22 +209,25 @@ class _SDLParser:
             if self.peek("("):
                 self.skip_balanced("(", ")")
 
-    def parse_type_ref(self, depth: int = 0) -> tuple[str | None, bool]:
+    def parse_type_ref(self, depth: int = 0) -> tuple[str | None, bool, str]:
         if depth > 64:
             raise GraphQLParseError("GraphQL type reference nesting exceeds 64 levels")
         required = False
         if self.peek("["):
             self.take()
-            name, _ = self.parse_type_ref(depth + 1)
+            name, _inner_required, inner_signature = self.parse_type_ref(depth + 1)
             self.expect("]")
+            signature = f"[{inner_signature}]"
         else:
             name = self.take()
             if not re.fullmatch(r"[_A-Za-z][_0-9A-Za-z]*", name):
                 raise GraphQLParseError(f"expected a named type, got {name!r}")
+            signature = name
         if self.peek("!"):
             self.take()
             required = True
-        return name, required
+            signature += "!"
+        return name, required, signature
 
     def parse_arguments(self) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -181,7 +242,7 @@ class _SDLParser:
             if not re.fullmatch(r"[_A-Za-z][_0-9A-Za-z]*", name):
                 raise GraphQLParseError(f"invalid argument name {name!r}")
             self.expect(":")
-            type_name, required = self.parse_type_ref()
+            type_name, required, type_signature = self.parse_type_ref()
             has_default = False
             if self.peek("="):
                 has_default = True
@@ -199,7 +260,8 @@ class _SDLParser:
                     elif tok in ("]", "}"):
                         depth = max(0, depth - 1)
             self.skip_directives()
-            result[name] = {"type": type_name, "required": required and not has_default}
+            result[name] = {"type": type_name, "type_signature": type_signature,
+                            "required": required and not has_default}
         self.expect(")")
         return result
 
@@ -211,6 +273,36 @@ class _SDLParser:
                 if self.i >= len(self.t):
                     break
                 token = self.take()
+            if token == "directive":
+                self.expect("@")
+                directive_name = self.take()
+                if not re.fullmatch(r"[_A-Za-z][_0-9A-Za-z]*", directive_name):
+                    raise GraphQLParseError(f"invalid directive name {directive_name!r}")
+                if directive_name in self.directives:
+                    raise GraphQLParseError(f"duplicate directive definition {directive_name!r}")
+                args = self.parse_arguments() if self.peek("(") else {}
+                repeatable = False
+                if self.peek("repeatable"):
+                    self.take()
+                    repeatable = True
+                self.expect("on")
+                locations: set[str] = set()
+                while self.i < len(self.t):
+                    location = self.take()
+                    if location == "|":
+                        continue
+                    if location in {"type", "interface", "input", "enum", "scalar", "union", "schema", "extend", "directive"}:
+                        self.i -= 1
+                        break
+                    if not re.fullmatch(r"[_A-Za-z][_0-9A-Za-z]*", location):
+                        raise GraphQLParseError(f"invalid directive location {location!r}")
+                    locations.add(location)
+                if not locations:
+                    raise GraphQLParseError(f"directive {directive_name!r} must declare at least one location")
+                self.directives[directive_name] = {
+                    "args": args, "locations": sorted(locations), "repeatable": repeatable,
+                }
+                continue
             if token == "schema":
                 self.skip_directives()
                 if self.peek("{"):
@@ -225,7 +317,7 @@ class _SDLParser:
             if token not in {"type", "interface", "input", "enum", "scalar", "union"}:
                 continue
             name = self.take()
-            kind = {"TYPE": "OBJECT"}.get(token.upper(), token.upper())
+            kind = {"TYPE": "OBJECT", "INPUT": "INPUT_OBJECT"}.get(token.upper(), token.upper())
             if kind == "SCALAR":
                 self.skip_directives()
                 existing = self.types.get(name)
@@ -234,13 +326,35 @@ class _SDLParser:
                 self.types[name] = existing or {"kind": kind, "fields": {}}
                 continue
             if kind == "UNION":
-                # Union members are names separated by `|`; they do not form a field block.
-                while self.i < len(self.t) and self.t[self.i] not in {"type", "interface", "input", "enum", "scalar", "union", "schema", "extend"}:
-                    self.i += 1
+                # Union members are possible concrete types, not selectable fields.
+                while self.i < len(self.t) and not self.peek("="):
+                    if self.peek("@"):
+                        self.skip_directives()
+                    else:
+                        self.take()
+                members: set[str] = set()
+                if not self.peek("="):
+                    raise GraphQLParseError(f"union {name!r} is missing its member definition")
+                self.take()
+                while self.i < len(self.t):
+                    candidate = self.t[self.i]
+                    if candidate in {"type", "interface", "input", "enum", "scalar", "union", "schema", "extend"}:
+                        break
+                    self.take()
+                    if candidate == "|":
+                        continue
+                    if re.fullmatch(r"[_A-Za-z][_0-9A-Za-z]*", candidate):
+                        members.add(candidate)
+                if not members:
+                    raise GraphQLParseError(f"union {name!r} must contain at least one member")
                 existing = self.types.get(name)
                 if existing and not is_extension:
                     raise GraphQLParseError(f"duplicate type definition {name!r}")
-                self.types[name] = existing or {"kind": kind, "fields": {}}
+                if existing and existing.get("kind") != kind:
+                    raise GraphQLParseError(f"type extension for {name!r} does not match its original kind")
+                if existing:
+                    members.update(existing.get("members", []))
+                self.types[name] = {"kind": kind, "fields": {}, "members": sorted(members)}
                 continue
             # Skip implements clauses and directives until the type body or next definition.
             while self.i < len(self.t) and not self.peek("{"):
@@ -264,13 +378,15 @@ class _SDLParser:
                     if not re.fullmatch(r"[_A-Za-z][_0-9A-Za-z]*", field_name):
                         raise GraphQLParseError(f"invalid field name {field_name!r} in type {name}")
                     if kind == "ENUM":
-                        fields[field_name] = {"type": name, "args": {}}
+                        fields[field_name] = {"type": name, "type_signature": name, "args": {}}
                         self.skip_directives()
                         continue
                     args = self.parse_arguments() if self.peek("(") else {}
                     self.expect(":")
-                    field_type, _required = self.parse_type_ref()
+                    field_type, _required, type_signature = self.parse_type_ref()
+                    has_default = False
                     if self.peek("="):
+                        has_default = True
                         self.take()
                         depth = 0
                         while self.i < len(self.t):
@@ -285,7 +401,10 @@ class _SDLParser:
                             elif tok in ("]", "}"):
                                 depth = max(0, depth - 1)
                     self.skip_directives()
-                    fields[field_name] = {"type": field_type, "args": args}
+                    fields[field_name] = {"type": field_type, "type_signature": type_signature,
+                                          "required": (_required and not has_default)
+                                          if kind == "INPUT_OBJECT" else False,
+                                          "args": args}
                 self.expect("}")
             else:
                 self.skip_directives()
@@ -298,12 +417,14 @@ class _SDLParser:
                 combined = dict(existing.get("fields", {}))
                 combined.update(fields)
                 fields = combined
-            self.types[name] = {"kind": kind, "fields": fields}
+            self.types[name] = {"kind": kind, "fields": fields,
+                                **({"enum_values": sorted(fields)} if kind == "ENUM" else {})}
         if not self.types:
             raise GraphQLParseError("no GraphQL type definitions found in SDL")
         if self.roots.get("query") not in self.types:
             raise GraphQLParseError("SDL query root type is missing; declare `type Query` or `schema { query: ... }`")
-        return {"types": self.types, "roots": self.roots, "format": "schema-sdl"}
+        return {"types": self.types, "roots": self.roots, "directives": self.directives,
+                "directives_complete": True, "format": "schema-sdl"}
 
 
 def load_graphql_schema(path: str) -> dict[str, Any]:
@@ -535,7 +656,266 @@ def _analyze_operation(op: dict[str, Any], schema: dict[str, Any], fragments: di
     return {"operation": op["type"], "name": op.get("name"), "metrics": metrics, "findings": findings}
 
 
-def analyze_graphql(schema_path: str, query_path: str | None = None) -> dict[str, Any]:
+def compare_graphql_schemas(current: dict[str, Any], baseline: dict[str, Any]) -> list[dict[str, Any]]:
+    """Compare two normalized GraphQL schemas without inferring runtime behavior."""
+    if not isinstance(current, dict) or not isinstance(baseline, dict):
+        raise ValueError("GraphQL schema comparison requires normalized schema objects")
+    current_types = current.get("types")
+    baseline_types = baseline.get("types")
+    current_roots = current.get("roots")
+    baseline_roots = baseline.get("roots")
+    if not isinstance(current_types, dict) or not isinstance(baseline_types, dict):
+        raise ValueError("GraphQL schemas require type maps")
+    if not isinstance(current_roots, dict) or not isinstance(baseline_roots, dict):
+        raise ValueError("GraphQL schemas require root maps")
+
+    changes: list[dict[str, Any]] = []
+
+    def add(change: str, impact: str, path: str, message: str, **extra: Any) -> None:
+        item = {"change": change, "impact": impact, "path": path, "message": message}
+        item.update(extra)
+        changes.append(item)
+
+    ignored_types = {"String", "ID", "Boolean", "Float", "Int"}
+    for root_kind in ("query", "mutation", "subscription"):
+        old_root = baseline_roots.get(root_kind)
+        new_root = current_roots.get(root_kind)
+        if old_root != new_root:
+            impact = "breaking" if old_root else "non-breaking"
+            add("root-type-changed" if old_root else "root-type-added", impact,
+                f"/roots/{root_kind}",
+                f"The GraphQL {root_kind} root changed from {old_root!r} to {new_root!r}.",
+                root=root_kind, baseline_type=old_root, current_type=new_root)
+
+    old_directives = baseline.get("directives", {})
+    new_directives = current.get("directives", {})
+    if (baseline.get("directives_complete", True) is not True
+            or current.get("directives_complete", True) is not True):
+        add("directive-definitions-unavailable", "review", "/directives",
+            "Directive definitions were not included in one or both introspection snapshots; removals cannot be inferred.")
+        old_directives, new_directives = {}, {}
+    elif not isinstance(old_directives, dict) or not isinstance(new_directives, dict):
+        add("directive-definitions-invalid", "review", "/directives",
+            "GraphQL directive definitions could not be compared safely.")
+        old_directives, new_directives = {}, {}
+    for directive_name in sorted(set(old_directives) - set(new_directives)):
+        add("directive-removed", "breaking", f"/directives/{directive_name}",
+            f"GraphQL directive @{directive_name} was removed.", graphql_directive=directive_name)
+    for directive_name in sorted(set(new_directives) - set(old_directives)):
+        add("directive-added", "review", f"/directives/{directive_name}",
+            f"GraphQL directive @{directive_name} was added; review whether clients should adopt it.",
+            graphql_directive=directive_name)
+    for directive_name in sorted(set(old_directives) & set(new_directives)):
+        old_directive, new_directive = old_directives[directive_name], new_directives[directive_name]
+        path = f"/directives/{directive_name}"
+        if not isinstance(old_directive, dict) or not isinstance(new_directive, dict):
+            add("directive-definition-invalid", "review", path,
+                f"GraphQL directive @{directive_name} could not be compared safely.",
+                graphql_directive=directive_name)
+            continue
+        old_locations = set(old_directive.get("locations", []))
+        new_locations = set(new_directive.get("locations", []))
+        for location in sorted(old_locations - new_locations):
+            add("directive-location-removed", "breaking", path + f"/locations/{location}",
+                f"Location {location} was removed from directive @{directive_name}.",
+                graphql_directive=directive_name, graphql_location=location)
+        for location in sorted(new_locations - old_locations):
+            add("directive-location-added", "review", path + f"/locations/{location}",
+                f"Location {location} was added to directive @{directive_name}.",
+                graphql_directive=directive_name, graphql_location=location)
+        old_repeatable = old_directive.get("repeatable") is True
+        new_repeatable = new_directive.get("repeatable") is True
+        if old_repeatable != new_repeatable:
+            impact = "breaking" if old_repeatable and not new_repeatable else "review"
+            add("directive-repeatability-changed", impact, path + "/repeatable",
+                f"Repeatability of directive @{directive_name} changed.",
+                graphql_directive=directive_name, baseline_repeatable=old_repeatable,
+                current_repeatable=new_repeatable)
+        old_args = old_directive.get("args", {})
+        new_args = new_directive.get("args", {})
+        if not isinstance(old_args, dict) or not isinstance(new_args, dict):
+            add("directive-arguments-invalid", "review", path + "/args",
+                f"Arguments for directive @{directive_name} could not be compared safely.",
+                graphql_directive=directive_name)
+            continue
+        for arg_name in sorted(set(old_args) - set(new_args)):
+            add("directive-argument-removed", "breaking", path + f"/args/{arg_name}",
+                f"Argument {arg_name} was removed from directive @{directive_name}.",
+                graphql_directive=directive_name, graphql_argument=arg_name)
+        for arg_name in sorted(set(new_args) - set(old_args)):
+            arg = new_args[arg_name]
+            required = isinstance(arg, dict) and arg.get("required") is True
+            add("directive-required-argument-added" if required else "directive-optional-argument-added",
+                "breaking" if required else "non-breaking", path + f"/args/{arg_name}",
+                f"Argument {arg_name} was added to directive @{directive_name}"
+                + (" as required." if required else " as optional."),
+                graphql_directive=directive_name, graphql_argument=arg_name)
+        for arg_name in sorted(set(old_args) & set(new_args)):
+            old_arg, new_arg = old_args[arg_name], new_args[arg_name]
+            arg_path = path + f"/args/{arg_name}"
+            if not isinstance(old_arg, dict) or not isinstance(new_arg, dict):
+                add("directive-argument-invalid", "review", arg_path,
+                    f"Argument {arg_name} on directive @{directive_name} could not be compared safely.",
+                    graphql_directive=directive_name, graphql_argument=arg_name)
+                continue
+            old_sig = old_arg.get("type_signature") or old_arg.get("type")
+            new_sig = new_arg.get("type_signature") or new_arg.get("type")
+            became_required = (old_arg.get("type") == new_arg.get("type")
+                               and old_arg.get("required") is False
+                               and new_arg.get("required") is True)
+            if became_required:
+                add("directive-argument-made-required", "breaking", arg_path,
+                    f"Argument {arg_name} on directive @{directive_name} became required.",
+                    graphql_directive=directive_name, graphql_argument=arg_name)
+            elif old_sig != new_sig:
+                add("directive-argument-type-changed", "breaking", arg_path,
+                    f"Argument {arg_name} on directive @{directive_name} changed type.",
+                    graphql_directive=directive_name, graphql_argument=arg_name,
+                    baseline_type=old_sig, current_type=new_sig)
+
+    old_names = {name for name in baseline_types
+                 if name not in ignored_types and not str(name).startswith("__")}
+    new_names = {name for name in current_types
+                 if name not in ignored_types and not str(name).startswith("__")}
+    for type_name in sorted(old_names - new_names):
+        add("type-removed", "breaking", f"/types/{type_name}",
+            f"GraphQL type {type_name!r} was removed.", graphql_type=type_name)
+    for type_name in sorted(new_names - old_names):
+        add("type-added", "non-breaking", f"/types/{type_name}",
+            f"GraphQL type {type_name!r} was added.", graphql_type=type_name)
+
+    for type_name in sorted(old_names & new_names):
+        old_info = baseline_types[type_name]
+        new_info = current_types[type_name]
+        if not isinstance(old_info, dict) or not isinstance(new_info, dict):
+            add("type-definition-invalid", "review", f"/types/{type_name}",
+                f"GraphQL type {type_name!r} could not be compared safely.", graphql_type=type_name)
+            continue
+        old_kind, new_kind = old_info.get("kind"), new_info.get("kind")
+        if old_kind != new_kind:
+            add("type-kind-changed", "breaking", f"/types/{type_name}/kind",
+                f"GraphQL type {type_name!r} changed kind from {old_kind!r} to {new_kind!r}.",
+                graphql_type=type_name, baseline_kind=old_kind, current_kind=new_kind)
+            continue
+        if old_kind == "UNION":
+            old_members = set(old_info.get("members", []))
+            new_members = set(new_info.get("members", []))
+            for member in sorted(old_members - new_members):
+                add("union-member-removed", "breaking", f"/types/{type_name}/members/{member}",
+                    f"Possible type {member!r} was removed from union {type_name!r}.",
+                    graphql_type=type_name, graphql_member=member)
+            for member in sorted(new_members - old_members):
+                add("union-member-added", "review", f"/types/{type_name}/members/{member}",
+                    f"Possible type {member!r} was added to union {type_name!r}; review exhaustive client handling.",
+                    graphql_type=type_name, graphql_member=member)
+            continue
+        if old_kind == "ENUM":
+            old_values = set(old_info.get("enum_values", old_info.get("fields", {}).keys()))
+            new_values = set(new_info.get("enum_values", new_info.get("fields", {}).keys()))
+            for enum_value in sorted(old_values - new_values):
+                add("enum-value-removed", "breaking", f"/types/{type_name}/enum_values/{enum_value}",
+                    f"Enum value {type_name}.{enum_value} was removed.",
+                    graphql_type=type_name, graphql_enum_value=enum_value)
+            for enum_value in sorted(new_values - old_values):
+                add("enum-value-added", "review", f"/types/{type_name}/enum_values/{enum_value}",
+                    f"Enum value {type_name}.{enum_value} was added; review exhaustive client handling.",
+                    graphql_type=type_name, graphql_enum_value=enum_value)
+            continue
+        old_fields = old_info.get("fields", {})
+        new_fields = new_info.get("fields", {})
+        if not isinstance(old_fields, dict) or not isinstance(new_fields, dict):
+            add("type-fields-invalid", "review", f"/types/{type_name}/fields",
+                f"Fields on GraphQL type {type_name!r} could not be compared safely.", graphql_type=type_name)
+            continue
+        for field_name in sorted(set(old_fields) - set(new_fields)):
+            add("field-removed", "breaking", f"/types/{type_name}/fields/{field_name}",
+                f"Field {type_name}.{field_name} was removed.", graphql_type=type_name,
+                graphql_field=field_name)
+        for field_name in sorted(set(new_fields) - set(old_fields)):
+            added_field = new_fields[field_name]
+            required_input = (old_kind == "INPUT_OBJECT" and isinstance(added_field, dict)
+                              and added_field.get("required") is True)
+            add("required-input-field-added" if required_input else "field-added",
+                "breaking" if required_input else "non-breaking",
+                f"/types/{type_name}/fields/{field_name}",
+                f"Field {type_name}.{field_name} was added" +
+                (" as a required input field." if required_input else "."),
+                graphql_type=type_name, graphql_field=field_name)
+        for field_name in sorted(set(old_fields) & set(new_fields)):
+            old_field, new_field = old_fields[field_name], new_fields[field_name]
+            path = f"/types/{type_name}/fields/{field_name}"
+            if not isinstance(old_field, dict) or not isinstance(new_field, dict):
+                add("field-definition-invalid", "review", path,
+                    f"Field {type_name}.{field_name} could not be compared safely.",
+                    graphql_type=type_name, graphql_field=field_name)
+                continue
+            old_signature = old_field.get("type_signature") or old_field.get("type")
+            new_signature = new_field.get("type_signature") or new_field.get("type")
+            if old_signature != new_signature:
+                input_made_required = (old_kind == "INPUT_OBJECT"
+                                       and old_field.get("type") == new_field.get("type")
+                                       and old_field.get("required") is False
+                                       and new_field.get("required") is True)
+                if input_made_required:
+                    add("input-field-made-required", "breaking", path,
+                        f"Input field {type_name}.{field_name} became required.",
+                        graphql_type=type_name, graphql_field=field_name)
+                else:
+                    add("field-type-changed", "breaking", path,
+                        f"Field {type_name}.{field_name} changed type from {old_signature!r} to {new_signature!r}.",
+                        graphql_type=type_name, graphql_field=field_name,
+                        baseline_type=old_signature, current_type=new_signature)
+            old_args = old_field.get("args", {})
+            new_args = new_field.get("args", {})
+            if not isinstance(old_args, dict) or not isinstance(new_args, dict):
+                add("field-arguments-invalid", "review", path + "/args",
+                    f"Arguments for {type_name}.{field_name} could not be compared safely.",
+                    graphql_type=type_name, graphql_field=field_name)
+                continue
+            for arg_name in sorted(set(old_args) - set(new_args)):
+                add("argument-removed", "breaking", path + f"/args/{arg_name}",
+                    f"Argument {type_name}.{field_name}({arg_name}) was removed.",
+                    graphql_type=type_name, graphql_field=field_name, graphql_argument=arg_name)
+            for arg_name in sorted(set(new_args) - set(old_args)):
+                arg = new_args[arg_name]
+                required = isinstance(arg, dict) and arg.get("required") is True
+                add("required-argument-added" if required else "optional-argument-added",
+                    "breaking" if required else "non-breaking", path + f"/args/{arg_name}",
+                    f"Argument {type_name}.{field_name}({arg_name}) was added"
+                    + (" as required." if required else " as optional."),
+                    graphql_type=type_name, graphql_field=field_name, graphql_argument=arg_name)
+            for arg_name in sorted(set(old_args) & set(new_args)):
+                old_arg, new_arg = old_args[arg_name], new_args[arg_name]
+                if not isinstance(old_arg, dict) or not isinstance(new_arg, dict):
+                    add("argument-definition-invalid", "review", path + f"/args/{arg_name}",
+                        f"Argument {type_name}.{field_name}({arg_name}) could not be compared safely.",
+                        graphql_type=type_name, graphql_field=field_name, graphql_argument=arg_name)
+                    continue
+                old_arg_type = old_arg.get("type_signature") or old_arg.get("type")
+                new_arg_type = new_arg.get("type_signature") or new_arg.get("type")
+                if old_arg_type != new_arg_type:
+                    became_required = (old_arg.get("type") == new_arg.get("type")
+                                       and old_arg.get("required") is False
+                                       and new_arg.get("required") is True)
+                    if became_required:
+                        add("argument-made-required", "breaking", path + f"/args/{arg_name}",
+                            f"Argument {type_name}.{field_name}({arg_name}) became required.",
+                            graphql_type=type_name, graphql_field=field_name, graphql_argument=arg_name)
+                    else:
+                        add("argument-type-changed", "breaking", path + f"/args/{arg_name}",
+                            f"Argument {type_name}.{field_name}({arg_name}) changed type from {old_arg_type!r} to {new_arg_type!r}.",
+                            graphql_type=type_name, graphql_field=field_name, graphql_argument=arg_name,
+                            baseline_type=old_arg_type, current_type=new_arg_type)
+                elif old_arg.get("required") is False and new_arg.get("required") is True:
+                    add("argument-made-required", "breaking", path + f"/args/{arg_name}",
+                        f"Argument {type_name}.{field_name}({arg_name}) became required.",
+                        graphql_type=type_name, graphql_field=field_name, graphql_argument=arg_name)
+    changes.sort(key=lambda item: (item["path"], item["change"], item["impact"]))
+    return changes
+
+
+def analyze_graphql(schema_path: str, query_path: str | None = None,
+                    baseline_path: str | None = None) -> dict[str, Any]:
     schema = load_graphql_schema(schema_path)
     types = schema["types"]
     summary = {"types": len(types), "object_types": sum(1 for v in types.values() if v.get("kind") == "OBJECT"),
@@ -560,7 +940,18 @@ def analyze_graphql(schema_path: str, query_path: str | None = None) -> dict[str
                                        "message": f"Operation name {duplicate!r} is used more than once.",
                                        "field_path": "<document>"})
         result["operations"] = analyzed
-        result["findings"].extend(item for op in analyzed for item in op["findings"])
+        # The per-operation arrays remain unchanged for existing consumers. The
+        # flattened findings stream also carries the operation identity so a
+        # downstream aggregator never has to guess which query/mutation produced
+        # a field-level observation.
+        for operation_result in analyzed:
+            for finding in operation_result["findings"]:
+                flattened = dict(finding)
+                flattened["graphql_operation_type"] = operation_result["operation"]
+                operation_name = operation_result.get("name")
+                if isinstance(operation_name, str) and operation_name:
+                    flattened["graphql_operation_name"] = operation_name
+                result["findings"].append(flattened)
         result["query_summary"] = {"operation_count": len(analyzed),
                                    "field_count": sum(x["metrics"]["field_count"] for x in analyzed),
                                    "max_depth": max((x["metrics"]["max_depth"] for x in analyzed), default=0),
@@ -570,6 +961,17 @@ def analyze_graphql(schema_path: str, query_path: str | None = None) -> dict[str
             result["findings"].append({"severity": "info", "code": "graphql-mutation-present",
                                        "message": "The document contains mutation operations; this is an operation type, not evidence of an authorization flaw.",
                                        "field_path": "<document>"})
+    if baseline_path:
+        baseline_schema = load_graphql_schema(baseline_path)
+        changes = compare_graphql_schemas(schema, baseline_schema)
+        result["compatibility"] = {
+            "baseline_format": baseline_schema["format"],
+            "current_format": schema["format"],
+            "changes": changes,
+            "breaking": sum(1 for item in changes if item["impact"] == "breaking"),
+            "review": sum(1 for item in changes if item["impact"] == "review"),
+            "non_breaking": sum(1 for item in changes if item["impact"] == "non-breaking"),
+        }
     counts = {level: sum(1 for item in result["findings"] if item["severity"] == level)
               for level in ("error", "warning", "info")}
     result["finding_summary"] = counts

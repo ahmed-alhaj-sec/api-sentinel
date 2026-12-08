@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "states": [
+    "draft",
+    "submitted",
+    "approved",
+    "completed",
+    "cancelled"
+  ],
+  "transitions": [
+    {
+      "operation": "submit",
+      "from": "draft",
+      "to": "submitted",
+      "roles": [
+        "customer"
+      ]
+    },
+    {
+      "operation": "approve",
+      "from": "submitted",
+      "to": "approved",
+      "roles": [
+        "approver"
+      ]
+    }
+  ]
+}

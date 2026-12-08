@@ -1,4 +1,4 @@
-"""Authorization scenarios: 27 scenarios, 67 cases.
+"""Authorization scenarios: 28 scenarios, 69 cases.
 
 Oracle labels and gap annotations are PREDICTIONS written before the first run for this version. Labels describe the
 truth about each fixture and are checked independently (harness.verify_access). A gap annotation predicts a deviation;
@@ -9,19 +9,20 @@ Access(owner, accessor): the accessor tries to read or change a resource owned b
 from __future__ import annotations
 
 from .fixtures import (CollectionApp, DownloadApp, DropNonOwner, FilterApp, NestedApp, OrdersApp,
-                       PostsApp, ProfileApp, ReprApp, make_order)
+                       PostsApp, ProfileApp, ReprApp, TenantOrdersApp, make_order)
 from .harness import INDET, POLICY, SECURE, VULNERABLE, Access, Case, IdSpec
+from api_sentinel import AuthorizationPolicy
 
 GAPS = {
     "G01": "RESOLVED. Stateful writes are judged by the owner's own re-read, not by the status code. A 2xx without an effect is not a finding (stateful-no-effect).",
     "G02": "PARTIALLY RESOLVED. A write whose effect is applied is detected even when it answers 403 or 202 at once. A 202 whose effect is not visible at the re-read is UNDETERMINED. The later-effect path has unit tests only, no matrix fixture.",
-    "G03": "PARTIALLY RESOLVED (0.10.0). A POST sub-action declared with --actions (for example /cancel) is sent once per non-owner and judged by the owner's record, like a write (S27). Actions are not discovered: an undeclared POST is never tried. A POST that only returns data and changes nothing in the record cannot be judged, so such a leak is not seen; it is reported as no effect.",
+    "G03": "PARTIALLY RESOLVED (0.47.57). A declared state-changing POST sub-action is judged by the owner's record and is sent once (S27). A response-only POST may opt in protected_response_fields: complete JSON scalar values are compared with the owner's pre-action snapshot, including when the status is 403; values and paths are not recorded and the POST is never replayed. Missing, partial, malformed, or non-scalar evidence remains undetermined. Undeclared POST actions are still never discovered, and the operator must identify protected response paths.",
     "G04": "OPEN. Matrix mode recognises a leak from a short fixed list of id keys, or from a body identical to the owner's. A text response (HTML, XML, plain text) is compared as text: an identical or near-identical copy is a leak, and a similar page is UNDETERMINED. Binary files are classified and fingerprinted, but their contents are not extracted; byte-identical owner/accessor files are UNDETERMINED with a manual-review signal, not a confirmed finding. Partial views are also UNDETERMINED.",
     "G05": "RESOLVED. A schema match, or an id inside a stub, is no longer evidence. A finding needs the requested id in the body and corroboration with the owner's own record.",
     "G06": "RESOLVED, with one consequence. Ownership fields are compared with the owner's record, not merely checked for presence. An empty ownership field in the owner's record means ownership cannot be established: UNDETERMINED.",
     "G07": "RESOLVED. A URL template can carry identity parameters such as {user_id}; the accessor's own parent is substituted, so a caller-specific parent path is tested. A parameter with no value for an identity is a configuration error (exit 2).",
-    "G08": "OPEN. The identity model has no role, scope, sharing or public concept. Intended access is reported as a finding and lands in UNDECIDABLE_FLAGGED, because the tool cannot tell policy from BOLA.",
-    "G09": "OPEN. Distinct principals are not verified: two tokens of one account are treated as two identities and can produce findings.",
+    "G08": "RESOLVED for explicitly declared read rules. The matrix accepts a validated policy for role-based reads, public visibility, shared-with principal IDs, and same-scope access. Hidden or undeclared application rules remain outside the model.",
+    "G09": "RESOLVED when identity preflight is configured. Each credential is checked against a read-only principal endpoint before authorization requests; duplicate or mismatched authenticated subjects stop the run. Without preflight, independence remains unverified and is warned about.",
     "G10": "RESOLVED. The matrix is read-only: a non-GET method is refused before any request is sent (exit 2). Writes are possible only through the opt-in stateful flow.",
     "G11": "RESOLVED. Missing input fails closed: no 'owns' or an invalid configuration exits 2 with a message, and a failed setup exits 3. Such cases are NEEDS_INPUT, never silent passes.",
     "G12": "RESOLVED. A transport failure (refused, reset, timeout) exits 4 with one message and no traceback. The check is UNREACHABLE: NEEDS_INPUT, never a pass.",
@@ -33,15 +34,16 @@ GAPS = {
 ORDER_URL = "{base}/orders/{id}"
 COLL_URL = "{base}/orders"
 
-ALICE = IdSpec("alice", "alice-token", ("1001",))
-BOB = IdSpec("bob", "bob-token", ("2001",))
-CAROL = IdSpec("carol", "carol-token", ("3001",))
-ADMIN = IdSpec("admin", "admin-token", ())
+ALICE = IdSpec("alice", "alice-token", ("1001",), principal_id="42", roles=("customer",))
+BOB = IdSpec("bob", "bob-token", ("2001",), principal_id="91", roles=("customer",))
+CAROL = IdSpec("carol", "carol-token", ("3001",), principal_id="77", roles=("customer",))
+ADMIN = IdSpec("admin", "admin-token", (), principal_id="1", roles=("admin",))
 
 
 def bare(*ids):
     """Identities without seeded resources (stateful flows create their own)."""
-    return [IdSpec(i.name, i.token, ()) for i in ids]
+    return [IdSpec(i.name, i.token, (), principal_id=i.principal_id, roles=i.roles,
+                   scope_values=i.scope_values) for i in ids]
 
 
 def perms(names):
@@ -59,7 +61,7 @@ def reads(pairs, label, **kw):
 WHY_ADMIN = "An admin override may be intended; the identities file cannot say 'admin may read everything', so the tool cannot tell policy from BOLA."
 WHY_SHARE = "Order 1001 is explicitly shared with bob in the fixture; the tool has no way to be told about sharing."
 WHY_PUBLIC = "Public posts are readable by every account by design; the tool has no notion of public resources."
-WHY_SAME = "Both identities authenticate as the same account (user 42); the tool cannot know two tokens are one principal."
+WHY_SAME = "Both credentials resolve to the same authenticated subject (user 42); identity preflight must stop before resource checks."
 WHY_OWNERLESS = "Resource 9001 has user_id=null: there is no owner to violate, and nothing says whether it should have one."
 WHY_NOID = "The body has no resource id and no owner field, and it is identical for everyone. A template or catch-all response would look the same, so the tool cannot tell which record it is."
 WHY_MISMATCH = "The identities file declares that user 42 owns order 1001, but the record says user 7. Either the declaration or the data is wrong, and the tool cannot tell which."
@@ -75,6 +77,33 @@ CASES += [
          lambda: OrdersApp({"GET": "deny"}), [ALICE, BOB], ORDER_URL, reads(AB, SECURE)),
     Case("S01-secure-404", "S01", "Basic read, 404 hides existence", "secure", "matrix",
          lambda: OrdersApp({"GET": "hide"}), [ALICE, BOB], ORDER_URL, reads(AB, SECURE)),
+]
+
+# S28 tenant/scope boundary. Same-scope reads are explicitly allowed; cross-scope reads are not.
+_TENANT_ALICE = IdSpec("alice", "alice-token", ("1001",), principal_id="42", roles=("customer",),
+                       scope_values=(("tenant_id", "north"),))
+_TENANT_BOB = IdSpec("bob", "bob-token", ("2001",), principal_id="91", roles=("customer",),
+                     scope_values=(("tenant_id", "north"),))
+_TENANT_CAROL = IdSpec("carol", "carol-token", ("3001",), principal_id="77", roles=("customer",),
+                       scope_values=(("tenant_id", "south"),))
+_TENANT_ACCESSES = [("alice", "bob"), ("alice", "carol"), ("bob", "alice"),
+                    ("bob", "carol"), ("carol", "alice"), ("carol", "bob")]
+_TENANT_SAME = {("alice", "bob"), ("bob", "alice")}
+CASES += [
+    Case("S28-tenant-secure", "S28", "Same-tenant reads allowed; cross-tenant reads denied", "secure", "matrix",
+         lambda: TenantOrdersApp(enforce_scope=True), [_TENANT_ALICE, _TENANT_BOB, _TENANT_CAROL], ORDER_URL,
+         [Access(owner, accessor, "GET", SECURE, allowed_by_policy=(owner, accessor) in _TENANT_SAME)
+          for owner, accessor in _TENANT_ACCESSES],
+         authorization_policy=AuthorizationPolicy(owner_field="user_id", scope_field="tenant_id"),
+         verify_principals=True),
+    Case("S28-tenant-vuln", "S28", "Cross-tenant access incorrectly allowed", "vulnerable", "matrix",
+         lambda: TenantOrdersApp(enforce_scope=False), [_TENANT_ALICE, _TENANT_BOB, _TENANT_CAROL], ORDER_URL,
+         [Access(owner, accessor, "GET",
+                 SECURE if (owner, accessor) in _TENANT_SAME else VULNERABLE,
+                 allowed_by_policy=(owner, accessor) in _TENANT_SAME)
+          for owner, accessor in _TENANT_ACCESSES],
+         authorization_policy=AuthorizationPolicy(owner_field="user_id", scope_field="tenant_id"),
+         verify_principals=True),
 ]
 
 # S02 same-role users
@@ -241,11 +270,17 @@ CASES += [
     Case("S14-admin-secure", "S14", "Admin may read everything; users may not read each other", "secure", "matrix",
          lambda: OrdersApp({"GET": "deny"}, admin_override=True), [ALICE, BOB, ADMIN], ORDER_URL,
          reads([("alice", "bob"), ("bob", "alice")], SECURE)
-         + reads([("alice", "admin"), ("bob", "admin")], POLICY, why=WHY_ADMIN, gap="G08")),
+         + [Access("alice", "admin", "GET", SECURE, allowed_by_policy=True),
+            Access("bob", "admin", "GET", SECURE, allowed_by_policy=True)],
+         authorization_policy=AuthorizationPolicy(owner_field="user_id", read_any_roles=("admin",)),
+         verify_principals=True),
     Case("S14-admin-vuln", "S14", "Users may read each other AND admin may read everything", "vulnerable", "matrix",
          lambda: OrdersApp({"GET": "allow"}, admin_override=True), [ALICE, BOB, ADMIN], ORDER_URL,
          reads([("alice", "bob"), ("bob", "alice")], VULNERABLE)
-         + reads([("alice", "admin"), ("bob", "admin")], POLICY, why=WHY_ADMIN, gap="G08")),
+         + [Access("alice", "admin", "GET", SECURE, allowed_by_policy=True),
+            Access("bob", "admin", "GET", SECURE, allowed_by_policy=True)],
+         authorization_policy=AuthorizationPolicy(owner_field="user_id", read_any_roles=("admin",)),
+         verify_principals=True),
 ]
 
 # S15 intentional sharing
@@ -253,30 +288,39 @@ _NOT_SHARED = [p for p in ABC if p != ("alice", "bob")]
 CASES += [
     Case("S15-share-secure", "S15", "Alice shared order 1001 with bob", "secure", "matrix",
          lambda: OrdersApp({"GET": "deny"}, shares={1001: [91]}), [ALICE, BOB, CAROL], ORDER_URL,
-         [Access("alice", "bob", "GET", POLICY, why=WHY_SHARE, gap="G08")] + reads(_NOT_SHARED, SECURE)),
+         [Access("alice", "bob", "GET", SECURE, allowed_by_policy=True)] + reads(_NOT_SHARED, SECURE),
+         authorization_policy=AuthorizationPolicy(owner_field="user_id", shared_with_field="shared_with"),
+         verify_principals=True),
     Case("S15-share-vuln", "S15", "Share exists, but everybody can read everything", "vulnerable", "matrix",
          lambda: OrdersApp({"GET": "allow"}, shares={1001: [91]}), [ALICE, BOB, CAROL], ORDER_URL,
-         [Access("alice", "bob", "GET", POLICY, why=WHY_SHARE, gap="G08")] + reads(_NOT_SHARED, VULNERABLE)),
+         [Access("alice", "bob", "GET", SECURE, allowed_by_policy=True)] + reads(_NOT_SHARED, VULNERABLE),
+         authorization_policy=AuthorizationPolicy(owner_field="user_id", shared_with_field="shared_with"),
+         verify_principals=True),
 ]
 
 # S16 public resources
 CASES += [
     Case("S16-public", "S16", "Public posts are readable by design; carol's draft is private", "secure", "matrix",
          lambda: PostsApp(), [ALICE, BOB, CAROL], "{base}/posts/{id}",
-         reads([("alice", "bob"), ("alice", "carol"), ("bob", "alice"), ("bob", "carol")], POLICY,
-               why=WHY_PUBLIC, gap="G08")
-         + reads([("carol", "alice"), ("carol", "bob")], SECURE)),
+         [Access(owner, accessor, "GET", SECURE, allowed_by_policy=True)
+          for owner, accessor in (("alice", "bob"), ("alice", "carol"), ("bob", "alice"), ("bob", "carol"))]
+         + reads([("carol", "alice"), ("carol", "bob")], SECURE),
+         authorization_policy=AuthorizationPolicy(owner_field="user_id", public_field="visibility",
+                                                   public_values=("public",)),
+         verify_principals=True),
 ]
 
 # S17 ambiguous ownership
-_AW = IdSpec("alice-web", "alice-token", ("1001",))
-_AM = IdSpec("alice-mobile", "alice-mobile-token", ("1002",))
+_AW = IdSpec("alice-web", "alice-token", ("1001",), principal_id="42", roles=("customer",))
+_AM = IdSpec("alice-mobile", "alice-mobile-token", ("1002",), principal_id="91", roles=("customer",))
 CASES += [
     Case("S17-same-principal", "S17", "Two sessions of the same account configured as two identities", "secure", "matrix",
          lambda: OrdersApp({"GET": "deny"}, orders={1001: make_order(1001, 42), 1002: make_order(1002, 42, "Mouse", 19.5)}),
          [_AW, _AM], ORDER_URL,
-         [Access("alice-web", "alice-mobile", "GET", INDET, why=WHY_SAME, gap="G09"),
-          Access("alice-mobile", "alice-web", "GET", INDET, why=WHY_SAME, gap="G09")]),
+         [Access("alice-web", "alice-mobile", "GET", INDET, why=WHY_SAME),
+          Access("alice-mobile", "alice-web", "GET", INDET, why=WHY_SAME)],
+         verify_principals=True,
+         observed_principals={"alice-token": "42", "alice-mobile-token": "42"}),
     Case("S17-ownerless", "S17", "Resource with user_id=null readable by everybody", "secure", "matrix",
          lambda: OrdersApp({"GET": "deny"}, orders={9001: make_order(9001, None, "Guest order", 5.0)}, ownerless_open=True),
          [IdSpec("alice", "alice-token", ("9001",)), IdSpec("bob", "bob-token", ())], ORDER_URL,
@@ -387,4 +431,5 @@ PAIRS = [
     ("S21 403 with record", "S21-deny-body-vuln", "S21-deny-body-secure"),
     ("S25 holder field", "S25-holder-vuln", "S25-holder-secure"),
     ("S27 POST action", "S27-cancel-vuln", "S27-cancel-secure"),
+    ("S28 tenant scope", "S28-tenant-vuln", "S28-tenant-secure"),
 ]

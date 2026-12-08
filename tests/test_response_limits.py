@@ -65,3 +65,53 @@ def test_truncated_text_response_is_undetermined_not_compared_as_a_complete_page
     assert result.verdict == "undetermined"
     assert "truncated" in result.reasons[0]
     assert not s._owner_text_ok(fp, "123")
+
+
+def test_partial_text_representation_is_undetermined_even_when_it_matches_owner_text():
+    fp = s.ResponseFP(status=206, elapsed_ms=1, size=20, content_type="text/plain", entropy=0,
+                      headers=["content-range"], shape=None, preview="Order 123", body="Order 123",
+                      partial_response=True)
+    result = s._judge_text("123", "Order 123", fp)
+    assert result.verdict == "undetermined"
+    assert "partial HTTP representation" in result.reasons[0]
+
+
+def test_partial_binary_representations_are_never_compared_as_complete_files():
+    owner = s.ResponseFP(status=206, elapsed_ms=1, size=12, content_type="application/pdf", entropy=0,
+                         headers=["content-range"], shape=None, preview="", body="", body_sha256="a" * 64,
+                         decoded_size=12, detected_format="pdf", partial_response=True)
+    accessor = s.ResponseFP(status=206, elapsed_ms=1, size=12, content_type="application/pdf", entropy=0,
+                            headers=["content-range"], shape=None, preview="", body="", body_sha256="a" * 64,
+                            decoded_size=12, detected_format="pdf", partial_response=True)
+    result = s._judge_binary("1001", owner, accessor)
+    assert result.verdict == "undetermined"
+    assert "partial HTTP representations" in result.reasons[0]
+    assert not any("byte-identical" in reason for reason in result.reasons)
+
+
+def test_partial_unevaluated_response_is_not_misclassified_as_a_complete_resource():
+    fp = s.ResponseFP(status=206, elapsed_ms=1, size=18, content_type="application/octet-stream", entropy=0,
+                      headers=["content-range"], shape=None, preview="", body="binary data",
+                      partial_response=True)
+    result = s._judge_unevaluated("1001", "json", fp)
+    assert result.verdict == "undetermined"
+    assert "partial HTTP representation" in result.reasons[0]
+
+
+def test_stateful_write_verification_does_not_report_no_effect_from_partial_owner_reread():
+    from api_sentinel import _Attempt, Identity, _judge_write
+
+    owner = Identity(name="owner", headers={"Authorization": "Bearer owner"}, roles=[], owns=["1001"], params={})
+    accessor = Identity(name="accessor", headers={"Authorization": "Bearer accessor"}, roles=[], owns=[], params={})
+    att = _Attempt("1001", owner, accessor, "http://127.0.0.1:1/records/1001", 1.0, [], False)
+    write = s.ResponseFP(status=204, elapsed_ms=1, size=0, content_type="", entropy=0,
+                         headers=[], shape=None, preview="")
+    partial_read = s.ResponseFP(status=206, elapsed_ms=1, size=10, content_type="application/json", entropy=0,
+                                headers=["content-range"], shape=None, preview="", body="{}",
+                                partial_response=True)
+    findings = _judge_write(att, "PATCH", att.creator_url, write, partial_read,
+                            lambda _: False, what="PATCH")
+    assert len(findings) == 1
+    assert findings[0].check == "authorization-undetermined"
+    assert findings[0].status == "needs_input"
+    assert "partial HTTP representation" in findings[0].evidence[0]

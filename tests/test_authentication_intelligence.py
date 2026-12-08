@@ -215,3 +215,158 @@ def test_bearer_value_with_three_invalid_segments_is_not_echoed(tmp_path):
     assert result["summary"]["jwt_metadata"]["format"] == "unparsed-jwt-shape"
     assert token not in json.dumps(result)
     assert "signature-secret" not in json.dumps(result)
+
+
+def test_cors_wildcard_with_credentials_is_flagged_as_invalid_not_as_exposure(tmp_path):
+    hostile_origin = "https://untrusted-origin.example.test"
+    path = write_json(tmp_path, "cors.json", {
+        "request": {"url": "https://api.example.test/profile", "method": "GET",
+                    "headers": {"Origin": hostile_origin, "Authorization": "Bearer hidden"}},
+        "response": {"status": 200, "headers": {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Credentials": "true",
+        }},
+    })
+    result = auth.analyze_authentication(path)
+    cors = result["summary"]["cors"]
+    codes = {item["code"] for item in result["findings"]}
+    assert "cors-wildcard-with-credentials" in codes
+    assert cors["allow_origin_kind"] == "wildcard"
+    assert cors["credentials_allowed"] is True
+    assert cors["origin_allowed_for_request"] is None
+    rendered = json.dumps(result)
+    assert hostile_origin not in rendered
+    assert "Bearer hidden" not in rendered
+
+
+def test_cors_wildcard_without_credentials_is_reported_as_allowed_for_observed_origin(tmp_path):
+    path = write_json(tmp_path, "cors.json", {
+        "request": {"url": "https://api.example.test/public", "method": "GET",
+                    "headers": {"Origin": "https://client.example.test"}},
+        "response": {"status": 200, "headers": {"Access-Control-Allow-Origin": "*"}},
+    })
+    cors = auth.analyze_authentication(path)["summary"]["cors"]
+    assert cors["allow_origin_kind"] == "wildcard"
+    assert cors["origin_allowed_for_request"] is True
+    assert cors["credentials_allowed"] is False
+
+
+def test_cors_preflight_checks_method_and_requested_headers_without_echoing_names(tmp_path):
+    path = write_json(tmp_path, "preflight.json", {
+        "request": {"url": "https://api.example.test/profile", "method": "OPTIONS",
+                    "headers": {
+                        "Origin": "https://client.example.test",
+                        "Access-Control-Request-Method": "PATCH",
+                        "Access-Control-Request-Headers": "Authorization, X-Internal-Trace",
+                    }},
+        "response": {"status": 204, "headers": {
+            "Access-Control-Allow-Origin": "https://client.example.test",
+            "Access-Control-Allow-Credentials": "true",
+            "Access-Control-Allow-Methods": "GET, POST",
+            "Access-Control-Allow-Headers": "Content-Type",
+            "Vary": "Origin",
+        }},
+    })
+    result = auth.analyze_authentication(path)
+    cors = result["summary"]["cors"]
+    codes = {item["code"] for item in result["findings"]}
+    assert cors["preflight"] is True
+    assert cors["requested_method_allowed"] is False
+    assert cors["requested_headers_count"] == 2
+    assert cors["unapproved_requested_headers_count"] == 2
+    assert "cors-preflight-method-not-allowed" in codes
+    assert "cors-preflight-headers-not-allowed" in codes
+    rendered = json.dumps(result)
+    assert "X-Internal-Trace" not in rendered
+    assert "client.example.test" not in rendered
+
+
+def test_cors_preflight_accepts_explicit_case_insensitive_method_and_header_allowlists(tmp_path):
+    path = write_json(tmp_path, "preflight.json", {
+        "request": {"url": "https://api.example.test/items", "method": "OPTIONS",
+                    "headers": {
+                        "Origin": "https://client.example.test",
+                        "Access-Control-Request-Method": "post",
+                        "Access-Control-Request-Headers": "content-type, authorization",
+                    }},
+        "response": {"status": 204, "headers": {
+            "Access-Control-Allow-Origin": "https://client.example.test",
+            "Access-Control-Allow-Credentials": "true",
+            "Access-Control-Allow-Methods": "GET, POST",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Vary": "Origin",
+        }},
+    })
+    result = auth.analyze_authentication(path)
+    cors = result["summary"]["cors"]
+    codes = {item["code"] for item in result["findings"]}
+    assert cors["requested_method_allowed"] is True
+    assert cors["unapproved_requested_headers_count"] == 0
+    assert "cors-preflight-method-not-allowed" not in codes
+    assert "cors-preflight-headers-not-allowed" not in codes
+
+
+def test_cors_multiple_allow_origins_and_null_origin_are_reviewed_without_values(tmp_path):
+    path = write_json(tmp_path, "cors.json", {
+        "request": {"url": "https://api.example.test/data", "method": "GET",
+                    "headers": {"Origin": "null"}},
+        "response": {"status": 200, "headers": {
+            "Access-Control-Allow-Origin": "null, https://client.example.test",
+        }},
+    })
+    result = auth.analyze_authentication(path)
+    codes = {item["code"] for item in result["findings"]}
+    assert "cors-multiple-allow-origins" in codes
+    assert "cors-null-origin-allowed" not in codes
+    assert result["summary"]["cors"]["allow_origin_kind"] == "multiple-values"
+    assert "client.example.test" not in json.dumps(result)
+
+
+def test_cors_null_origin_is_reviewed_when_it_is_the_observed_origin(tmp_path):
+    path = write_json(tmp_path, "cors.json", {
+        "request": {"url": "https://api.example.test/data", "method": "GET",
+                    "headers": {"Origin": "null"}},
+        "response": {"status": 200, "headers": {
+            "Access-Control-Allow-Origin": "null",
+        }},
+    })
+    result = auth.analyze_authentication(path)
+    assert "cors-null-origin-allowed" in {item["code"] for item in result["findings"]}
+    assert result["summary"]["cors"]["origin_allowed_for_request"] is True
+
+
+def test_cors_single_origin_match_without_vary_is_only_an_informational_review_signal(tmp_path):
+    path = write_json(tmp_path, "cors.json", {
+        "request": {"url": "https://api.example.test/data", "method": "GET",
+                    "headers": {"Origin": "https://client.example.test"}},
+        "response": {"status": 200, "headers": {
+            "Access-Control-Allow-Origin": "https://client.example.test",
+        }},
+    })
+    result = auth.analyze_authentication(path)
+    finding = next(item for item in result["findings"] if item["code"] == "cors-origin-match-without-vary")
+    assert finding["severity"] == "info"
+    assert result["summary"]["cors"]["origin_allowed_for_request"] is True
+
+
+def test_cors_without_origin_context_does_not_infer_an_allowed_origin(tmp_path):
+    path = write_json(tmp_path, "cors.json", {
+        "request": {"url": "https://api.example.test/data", "method": "GET", "headers": {}},
+        "response": {"status": 200, "headers": {"Access-Control-Allow-Origin": "*"}},
+    })
+    cors = auth.analyze_authentication(path)["summary"]["cors"]
+    assert cors["request_origin_present"] is False
+    assert cors["origin_allowed_for_request"] is None
+    assert cors["allow_origin_kind"] == "wildcard"
+
+
+def test_cors_specific_allowed_origin_without_request_origin_is_not_classified_as_different(tmp_path):
+    path = write_json(tmp_path, "cors.json", {
+        "request": {"url": "https://api.example.test/data", "method": "GET", "headers": {}},
+        "response": {"status": 200, "headers": {
+            "Access-Control-Allow-Origin": "https://configured-client.example.test",
+        }},
+    })
+    cors = auth.analyze_authentication(path)["summary"]["cors"]
+    assert cors["allow_origin_kind"] == "specific-origin"
+    assert cors["origin_allowed_for_request"] is None

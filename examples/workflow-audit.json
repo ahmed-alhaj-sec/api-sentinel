@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "states": ["draft", "submitted", "approved", "completed", "cancelled"],
+  "transitions": [
+    {"operation": "submit", "from": "draft", "to": "submitted", "roles": ["customer"]},
+    {"operation": "approve", "from": "submitted", "to": "approved", "roles": ["approver"]},
+    {"operation": "complete", "from": "approved", "to": "completed", "roles": ["operator"]},
+    {"operation": "cancel", "from": "draft", "to": "cancelled", "roles": ["customer"]}
+  ],
+  "observations": [
+    {
+      "resource_id": "order-1001",
+      "principal": "alice",
+      "role": "customer",
+      "operation": "submit",
+      "from": "draft",
+      "to": "submitted",
+      "outcome": "applied"
+    },
+    {
+      "resource_id": "order-1001",
+      "principal": "bob",
+      "role": "customer",
+      "operation": "approve",
+      "from": "submitted",
+      "to": "approved",
+      "outcome": "applied"
+    },
+    {
+      "resource_id": "order-1002",
+      "principal": "carol",
+      "role": "customer",
+      "operation": "approve",
+      "from": "submitted",
+      "to": "submitted",
+      "outcome": "denied"
+    }
+  ]
+}

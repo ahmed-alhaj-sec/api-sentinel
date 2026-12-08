@@ -1,0 +1,16 @@
+{
+  "identities": [
+    {
+      "name": "customer-owner",
+      "headers": {"Authorization": "Bearer replace-with-owner-test-token"},
+      "owns": [],
+      "roles": ["customer"]
+    },
+    {
+      "name": "second-customer-test",
+      "headers": {"Authorization": "Bearer replace-with-second-customer-test-token"},
+      "owns": [],
+      "roles": ["customer"]
+    }
+  ]
+}

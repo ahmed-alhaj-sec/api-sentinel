@@ -280,7 +280,12 @@ class OrdersApp:
             if self.view == "holder":
                 return Resp(200, {"id": order["id"], "holder": f"acct-{order['user_id']}",
                                   "item": order["item"], "total": order["total"]})
-            return Resp(200, dict(order))
+            record = dict(order)
+            # Expose the fixture's declared sharing rule as an API field so the authorization-policy
+            # evaluator can independently recognize a permitted shared read.
+            if self.shares:
+                record["shared_with"] = list(self.shares.get(oid, []))
+            return Resp(200, record)
         if verb in ("PATCH", "PUT"):
             body = req.body if isinstance(req.body, dict) else {}
             for key in ("item", "total"):
@@ -337,6 +342,34 @@ class PostsApp:
             return not_found()
         if post["visibility"] == "public" or post["user_id"] == user["id"]:
             return Resp(200, dict(post))
+        return forbidden()
+
+
+class TenantOrdersApp:
+    """A tenant-scoped order API used to pin same-tenant and cross-tenant policy behaviour."""
+
+    def __init__(self, enforce_scope: bool):
+        self.enforce_scope = enforce_scope
+        self.orders = {
+            1001: {**make_order(1001, 42), "tenant_id": "north"},
+            2001: {**make_order(2001, 91, "Monitor", 199.0), "tenant_id": "north"},
+            3001: {**make_order(3001, 77, "Mouse", 19.5), "tenant_id": "south"},
+        }
+
+    def __call__(self, req):
+        user = user_of(req)
+        parts = parts_of(req)
+        if not user:
+            return unauthorized()
+        if req.method != "GET" or len(parts) != 2 or parts[0] != "orders" or not parts[1].isdigit():
+            return not_found()
+        order = self.orders.get(int(parts[1]))
+        if order is None:
+            return not_found()
+        is_owner = order["user_id"] == user["id"]
+        same_tenant = order["tenant_id"] == ("north" if user["id"] in (42, 91) else "south")
+        if is_owner or not self.enforce_scope or same_tenant:
+            return Resp(200, dict(order))
         return forbidden()
 
 

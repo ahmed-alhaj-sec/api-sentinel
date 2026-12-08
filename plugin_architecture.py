@@ -459,6 +459,40 @@ class PluginManager:
         if selected is None:
             raise PluginError("external plugin distribution metadata is unavailable")
 
+        selected_files = selected.files
+        if selected_files is None:
+            raise PluginError("plugin distribution has no file inventory; refusing unsafe staging")
+        try:
+            listed_files = {Path(str(item)) for item in selected_files}
+        except (TypeError, ValueError):
+            raise PluginError("plugin distribution has an invalid file inventory") from None
+        # Reject traversal and absolute inventory entries before checking ownership so
+        # malformed RECORD paths receive the same explicit fail-closed treatment.
+        if any(relative.is_absolute() or not relative.parts
+               or any(part in ("..", "") for part in relative.parts)
+               for relative in listed_files):
+            raise PluginError("plugin distribution contains an unsafe file path")
+
+        # An entry point is metadata supplied by an installed distribution. Do not
+        # allow it to name a module that happens to come from the stdlib or one of
+        # its dependencies: the selected distribution must own the import target.
+        module_name, _attribute_path = PluginManager._entry_point_target(entry)
+        if not module_name:
+            raise PluginError("external plugin entry point has an invalid import target")
+        module_path = Path(*module_name.split("."))
+        allowed_module_paths = {module_path.with_suffix(".py"), module_path / "__init__.py"}
+        try:
+            from importlib.machinery import EXTENSION_SUFFIXES
+            for suffix in EXTENSION_SUFFIXES:
+                allowed_module_paths.add(Path(str(module_path) + suffix))
+                allowed_module_paths.add(module_path / ("__init__" + suffix))
+        except ImportError:  # pragma: no cover - importlib.machinery is part of Python
+            pass
+        if not listed_files.intersection(allowed_module_paths):
+            raise PluginError(
+                "external plugin entry point module is not owned by the selected distribution"
+            )
+
         def normalized(value: str) -> str:
             return re.sub(r"[-_.]+", "-", value).lower()
 
@@ -495,6 +529,8 @@ class PluginManager:
             if files is None:
                 raise PluginError(f"distribution {dist_name!r} has no file inventory; refusing unsafe staging")
             source_root = Path(dist.locate_file("")).resolve()
+            if source_root == Path("/") or not source_root.is_dir():
+                raise PluginError("plugin distribution has an unsafe package root")
             for item in files:
                 relative = Path(str(item))
                 if relative.is_absolute() or not relative.parts or any(part in ("..", "") for part in relative.parts):
@@ -684,8 +720,13 @@ class PluginManager:
             if site_root.exists():
                 clauses.append(f"(deny file-read* (subpath {self._sbpl_literal(str(site_root))}))")
         profile = "\n".join(clauses)
+        # Use the staged, private distribution tree when supplied. Passing the original
+        # installation root here would bypass staging and conflict with the sandbox's
+        # explicit denial of shared site-packages on macOS.
+        worker_plugin_root = (str(plugin_root_override.resolve())
+                              if plugin_root_override is not None else self._plugin_root(entry))
         return [sandbox_executable, "-p", profile, str(python), "-I", "-S", "-c", _PLUGIN_WORKER,
-                name, str(api_root_dir.resolve()), "3", self._plugin_root(entry),
+                name, str(api_root_dir.resolve()), "3", worker_plugin_root,
                 *self._entry_point_target(entry)]
 
     @staticmethod

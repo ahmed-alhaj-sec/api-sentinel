@@ -9,7 +9,7 @@ Findings are evidence-oriented review leads, not proof of a vulnerability.
 
 from __future__ import annotations
 import argparse, contextlib, copy, hashlib, hmac, json, math, os, secrets, statistics, sys, time, zlib
-import http.client, re, socket, threading, traceback
+import http.client, re, socket, tempfile, threading, traceback
 import urllib.error, urllib.request
 from dataclasses import dataclass, asdict, field, replace
 from collections import Counter
@@ -20,16 +20,31 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit
 
 from graphql_intelligence import analyze_graphql
 from api_schema_intelligence import analyze_openapi
+from resource_graph import infer_resource_graph, format_graph
 from authentication_intelligence import analyze_authentication
-from authorization_intelligence import analyze_authorization_matrix
+from authorization_intelligence import (analyze_authorization_matrix,
+                                         compare_authorization_policy_files)
+from workflow_intelligence import (analyze_workflow, analyze_workflow_document,
+                                   extract_workflow_state, load_workflow_document,
+                                   validate_live_workflow_policy)
+from state_diff_engine import diff_resource_state
+from field_authorization_intelligence import (analyze_field_authorization,
+                                               compare_field_authorization_policy_files)
+from websocket_intelligence import analyze_websocket, WebSocketAnalysisError
+from central_intelligence import (analyze_central_intelligence, render_central_html,
+                                   render_central_sarif, validate_provenance_integrity,
+                                   create_central_integrity_receipt,
+                                   verify_central_integrity_receipt,
+                                   refresh_central_provenance_integrity)
 from plugin_architecture import PluginError, PluginManager, load_plugin_input
 from dashboard import serve_dashboard
 from ci_cd_integration import (CIIntegrationError, evaluate_ci_report, load_ci_policy, render_artifact,
                                write_ci_artifact)
 from performance_scalability import (PerformanceClock, estimate_matrix_work, enforce_matrix_budget, MAX_MATRIX_CHECKS_LIMIT)
+from binary_intelligence import inspect_binary_payload
 
 
-__version__ = "0.31.1"
+__version__ = "0.47.68"
 OWNER_FIELDS_DEFAULT = ["user_id", "owner_id", "account_id", "customer_id", "created_by", "author_id", "tenant_id"]
 
 
@@ -82,6 +97,10 @@ class ResponseFP:
     image_dimensions: tuple[int, int] | None = None
     decoded_content_encoding: str = "identity"
     decode_error: str = ""
+    # HTTP range responses are valid transport responses but not complete representations.
+    # Keep this separate from byte-limit truncation to avoid treating a 206 as a full record.
+    partial_response: bool = False
+    binary_analysis: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -369,6 +388,14 @@ _QUERY_ASSIGNMENT = re.compile(
     r"api[_-]?key|access[_-]?key|client[_-]?secret|secret|password|passwd|pwd|credential|"
     r"authorization|auth|session(?:id)?|cookie)[\"']?\s*[:=]\s*)"
     r"(?P<quote>[\"']?)(?P<value>[^&\s#;,\"'<>}]+)(?P=quote)")
+# Keep output-boundary redaction aligned with Central Intelligence. These patterns
+# catch common opaque key families and compact JWTs even when diagnostics omit labels.
+_OPAQUE_CREDENTIAL = re.compile(
+    r"(?i)\b(?:sk-(?:live|test|proj)-[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|"
+    r"sk-[A-Za-z0-9_-]{24,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|ya29\.[A-Za-z0-9_-]{20,}|"
+    r"AIza[0-9A-Za-z_-]{30,})\b")
+_JWT_CREDENTIAL = re.compile(r"\b[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
 
 
 def _masker() -> re.Pattern[str] | None:
@@ -432,6 +459,8 @@ def _sanitize_sensitive_text(text: str) -> str:
     text = _URL_IN_TEXT.sub(replace_url, text)
     # Also cover query-style key=value material embedded in evidence or diagnostics.
     text = _QUERY_ASSIGNMENT.sub(lambda match: match.group("prefix") + match.group("quote") + "[REDACTED]" + match.group("quote"), text)
+    text = _OPAQUE_CREDENTIAL.sub("[REDACTED]", text)
+    text = _JWT_CREDENTIAL.sub("[REDACTED]", text)
     return text
 
 
@@ -450,17 +479,35 @@ def redact(value: Any) -> Any:
     """
     pattern = _masker()
 
-    def walk(node: Any) -> Any:
+    def walk(node: Any, parent_key: str | None = None) -> Any:
         if isinstance(node, str):
             cleaned = _sanitize_sensitive_text(node)
             return cleaned if pattern is None else _mask(cleaned, pattern)
         if isinstance(node, dict):
             result = {}
+            engine_label_containers = {
+                "engine_context", "engine_outcomes", "engine_summaries", "source_reports"
+            }
+            engine_names = {
+                "authentication", "authorization", "field_authorization", "workflow",
+                "api_schema", "graphql", "websocket",
+            }
+            aggregate_label_containers = {
+                "finding_categories", "finding_severities", "finding_statuses",
+            }
             for key, item in node.items():
-                if _sensitive_field(key):
+                # These four Central Intelligence mappings use analyzer names as
+                # dictionary keys. `authorization` is an engine label here, not an
+                # Authorization header or credential field. Keep the label while
+                # continuing to redact actual `authorization` fields everywhere else.
+                is_engine_label = (parent_key in engine_label_containers
+                                   and isinstance(key, str) and key in engine_names)
+                is_aggregate_label = (parent_key in aggregate_label_containers
+                                      and type(item) in (int, float))
+                if _sensitive_field(key) and not (is_engine_label or is_aggregate_label):
                     result[walk(key)] = "[REDACTED]"
                 else:
-                    result[walk(key)] = walk(item)
+                    result[walk(key)] = walk(item, key if isinstance(key, str) else None)
             return result
         if isinstance(node, list):
             return [walk(item) for item in node]
@@ -480,6 +527,10 @@ class _RedactingStream:
     def write(self, text: str) -> int:
         return self._stream.write(redact_text(text))
 
+    def write_pre_redacted(self, text: str) -> int:
+        """Write structured output that has already passed through ``redact``."""
+        return self._stream.write(text)
+
     def flush(self) -> None:
         self._stream.flush()
 
@@ -489,6 +540,7 @@ class _RedactingStream:
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB; wire and decoded response caps.
 MAX_RESPONSE_BYTES_LIMIT = 16 * 1024 * 1024  # hard upper bound, even when configured by the operator.
+MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # hard outbound body cap for CLI and library callers.
 _MAX_RESPONSE_BYTES = MAX_RESPONSE_BYTES
 
 
@@ -645,6 +697,12 @@ def request(method: str, url: str, headers: dict[str, str] | None = None,
             data: bytes | None = None, timeout: float = 15,
             max_response_bytes: int | None = None, *, _cleanup: bool = False) -> ResponseFP:
     headers = headers or {}
+    if data is not None and not isinstance(data, bytes):
+        raise ConfigError("request data must be bytes or None")
+    if data is not None and len(data) > MAX_REQUEST_BODY_BYTES:
+        raise ConfigError(
+            f"request body exceeds the hard limit of {MAX_REQUEST_BODY_BYTES} bytes"
+        )
     if max_response_bytes is None:
         max_response_bytes = _MAX_RESPONSE_BYTES
     method = method.upper()
@@ -709,6 +767,19 @@ def request(method: str, url: str, headers: dict[str, str] | None = None,
             parsed = None
     signature, image_dimensions = _sniff_binary_format(inspected)
     detected_format = signature or _mime_format(content_type)
+    media_type = (content_type or "").lower().split(";", 1)[0].strip()
+    partial_response = (
+        status == 206
+        or "content-range" in header_values
+        or media_type == "multipart/byteranges"
+    )
+    binary_analysis = inspect_binary_payload(
+        inspected, detected_format, complete=not truncated and not partial_response and not decode_error,
+        truncated=truncated, partial=partial_response,
+    )
+    if image_dimensions is None and binary_analysis.get("image_dimensions"):
+        dimensions = binary_analysis["image_dimensions"]
+        image_dimensions = (int(dimensions[0]), int(dimensions[1]))
     return ResponseFP(
         status=status,
         elapsed_ms=elapsed,
@@ -727,6 +798,8 @@ def request(method: str, url: str, headers: dict[str, str] | None = None,
         image_dimensions=image_dimensions,
         decoded_content_encoding=content_encoding or "identity",
         decode_error=decode_error,
+        partial_response=partial_response,
+        binary_analysis=binary_analysis,
     )
 
 
@@ -815,6 +888,8 @@ class Identity:
     principal_owner_field: str | None = None
     # Optional application roles used by the explicit authorization policy.
     roles: list[str] = field(default_factory=list)
+    # Explicit resource-scope values, keyed by the corresponding resource JSON field name.
+    scope_values: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -830,6 +905,7 @@ class AuthorizationPolicy:
     public_values: tuple[Any, ...] = ()
     shared_with_field: str | None = None
     read_any_roles: tuple[str, ...] = ()
+    scope_field: str | None = None
     version: int = 1
 
     def summary(self) -> dict[str, Any]:
@@ -841,6 +917,7 @@ class AuthorizationPolicy:
             "public_values": list(self.public_values),
             "shared_with_field": self.shared_with_field,
             "read_any_roles": list(self.read_any_roles),
+            "scope_field": self.scope_field,
             "scope": "read-only authorization matrix; stateful write checks are not governed by this policy",
         }
 
@@ -881,6 +958,7 @@ def load_identities(path: str) -> list[Identity]:
         raw_headers = item.get("headers", {})
         params = item.get("params", {})
         owner_values = item.get("owner_values", {})
+        scope_values = item.get("scope_values", {})
         owns = item.get("owns", [])
         principal_value = item.get("principal_id")
         raw_roles = item.get("roles", [])
@@ -889,8 +967,10 @@ def load_identities(path: str) -> list[Identity]:
         name = name_value.strip()
         if name in seen_names:
             raise ConfigError(f"duplicate identity name {name!r}")
-        if not isinstance(raw_headers, dict) or not isinstance(params, dict) or not isinstance(owner_values, dict):
-            raise ConfigError(f"identity {name!r}: 'headers', 'params' and 'owner_values' must be JSON objects")
+        if (not isinstance(raw_headers, dict) or not isinstance(params, dict) or
+                not isinstance(owner_values, dict) or not isinstance(scope_values, dict)):
+            raise ConfigError(f"identity {name!r}: 'headers', 'params', 'owner_values' and 'scope_values' "
+                              "must be JSON objects")
         if not isinstance(owns, list) or any(not isinstance(x, (str, int)) or isinstance(x, bool) for x in owns):
             raise ConfigError(f"identity {name!r}: 'owns' must be a list of string or integer resource ids")
         if (not isinstance(raw_roles, list) or
@@ -899,6 +979,21 @@ def load_identities(path: str) -> list[Identity]:
         roles = [role.strip().lower() for role in raw_roles]
         if len(set(roles)) != len(roles):
             raise ConfigError(f"identity {name!r}: 'roles' must not contain duplicates")
+        normalized_scope_values: dict[str, Any] = {}
+        for scope_name, scope_value in scope_values.items():
+            if (not isinstance(scope_name, str) or not scope_name.strip() or
+                    scope_value is None or isinstance(scope_value, (dict, list, bool)) or
+                    not isinstance(scope_value, (str, int, float)) or
+                    (isinstance(scope_value, str) and not scope_value.strip())):
+                raise ConfigError(f"identity {name!r}: scope_values must map non-empty field names to "
+                                  "non-empty string or numeric scalar values")
+            normalized_scope_name = scope_name.strip()
+            if normalized_scope_name in normalized_scope_values:
+                raise ConfigError(f"identity {name!r}: scope_values contains duplicate field names after trimming")
+            normalized_scope_values[normalized_scope_name] = (
+                _expand_env(scope_value, f"identity {name!r} scope_values.{scope_name}")
+                if isinstance(scope_value, str) else scope_value
+            )
         headers: dict[str, str] = {}
         for key, value in raw_headers.items():
             if not isinstance(key, str) or not key.strip() or not isinstance(value, (str, int, float)):
@@ -931,6 +1026,7 @@ def load_identities(path: str) -> list[Identity]:
                           for k, v in owner_values.items()},
             principal_id=principal_id,
             roles=roles,
+            scope_values=normalized_scope_values,
         ))
     if len(out) < 2:
         raise ConfigError("identities file needs at least two identities to run cross-account checks")
@@ -960,6 +1056,7 @@ def load_authorization_policy(path: str, identities: list[Identity]) -> Authoriz
     owner_field = field_name("owner_field", required=True)
     public_field = field_name("public_field")
     shared_with_field = field_name("shared_with_field")
+    scope_field = field_name("scope_field")
     public_values = resource.get("public_values", [])
     read_any_roles = resource.get("read_any_roles", [])
     if not isinstance(public_values, list) or any(
@@ -979,6 +1076,12 @@ def load_authorization_policy(path: str, identities: list[Identity]) -> Authoriz
         if missing:
             raise ConfigError("authorization policy shared_with_field needs principal_id for every identity: "
                               + ", ".join(missing))
+    if scope_field:
+        missing_scope = [identity.name for identity in identities
+                         if scope_field not in identity.scope_values]
+        if missing_scope:
+            raise ConfigError(f"authorization policy scope_field {scope_field!r} needs a matching "
+                              "scope_values entry for every identity: " + ", ".join(missing_scope))
     missing_principals = [identity.name for identity in identities if identity.principal_id is None]
     if missing_principals:
         raise ConfigError("authorization policy needs principal_id for every identity: "
@@ -989,6 +1092,7 @@ def load_authorization_policy(path: str, identities: list[Identity]) -> Authoriz
         public_values=tuple(public_values),
         shared_with_field=shared_with_field,
         read_any_roles=tuple(normalized_roles),
+        scope_field=scope_field,
     )
 
 
@@ -999,8 +1103,20 @@ def load_authorization_policy(path: str, identities: list[Identity]) -> Authoriz
 # created. Its effect is judged by the owner's own record: the values in 'expect' must show there after the request, and
 # must not have shown there before it. The status code of the request is never the evidence.
 
-_ACTION_KEYS = ("name", "url", "body", "expect")
+_ACTION_KEYS = ("name", "url", "body", "expect", "protected_response_fields", "async_operation")
 _ACTION_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+_ACTION_FIELD_PATH = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
+
+
+@dataclass(frozen=True)
+class AsyncOperationPolicy:
+    """Bounded polling policy for a 202 operation resource advertised by Location."""
+    status_field: str
+    pending_values: tuple[str, ...]
+    success_values: tuple[str, ...]
+    failure_values: tuple[str, ...]
+    max_polls: int = 5
+    interval_seconds: float = 0.2
 
 
 @dataclass
@@ -1009,6 +1125,65 @@ class PostAction:
     url: str                # a template with {id}; other {names} are filled from identity params, as for --url
     body: dict[str, Any]    # the JSON object sent with the POST
     expect: dict[str, Any]  # the owner's record shows these values once the action has taken effect
+    protected_response_fields: tuple[str, ...] = ()  # dotted fields compared with the owner's pre-action snapshot
+    async_operation: AsyncOperationPolicy | None = None
+
+
+def _load_async_operation_policy(value: Any, action_name: str) -> AsyncOperationPolicy:
+    label = f"action {action_name!r}: async_operation"
+    allowed = {"status_field", "pending_values", "success_values", "failure_values",
+               "max_polls", "interval_seconds"}
+    if not isinstance(value, dict):
+        raise ConfigError(f"{label} must be a JSON object")
+    unknown = sorted(set(value) - allowed)
+    missing = sorted(allowed - set(value))
+    if unknown or missing:
+        pieces = []
+        if unknown:
+            pieces.append("unknown key(s): " + ", ".join(unknown))
+        if missing:
+            pieces.append("missing key(s): " + ", ".join(missing))
+        raise ConfigError(f"{label} " + "; ".join(pieces))
+    status_field = value.get("status_field")
+    if (not isinstance(status_field, str) or len(status_field) > 256
+            or len(status_field.split(".")) > 8 or not _ACTION_FIELD_PATH.fullmatch(status_field)):
+        raise ConfigError(f"{label}.status_field must be a dotted JSON field path of at most 8 segments, "
+                          "e.g. operation.status")
+
+    parsed: dict[str, tuple[str, ...]] = {}
+    for key in ("pending_values", "success_values", "failure_values"):
+        raw = value.get(key)
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 8:
+            raise ConfigError(f"{label}.{key} must contain 1 to 8 unique status strings")
+        items = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip() or len(item.strip()) > 32:
+                raise ConfigError(f"{label}.{key} entries must be non-empty strings of at most 32 characters")
+            items.append(item.strip().casefold())
+        if len(set(items)) != len(items):
+            raise ConfigError(f"{label}.{key} must not contain duplicates")
+        parsed[key] = tuple(items)
+    overlaps = (set(parsed["pending_values"]) & set(parsed["success_values"])
+                | set(parsed["pending_values"]) & set(parsed["failure_values"])
+                | set(parsed["success_values"]) & set(parsed["failure_values"]))
+    if overlaps:
+        raise ConfigError(f"{label} status values must be disjoint")
+
+    max_polls = value.get("max_polls")
+    if type(max_polls) is not int or not 1 <= max_polls <= 10:
+        raise ConfigError(f"{label}.max_polls must be an integer from 1 to 10")
+    interval = value.get("interval_seconds")
+    if (isinstance(interval, bool) or not isinstance(interval, (int, float))
+            or not math.isfinite(float(interval)) or not 0 <= float(interval) <= 2.0):
+        raise ConfigError(f"{label}.interval_seconds must be a finite number from 0 to 2")
+    return AsyncOperationPolicy(
+        status_field=status_field,
+        pending_values=parsed["pending_values"],
+        success_values=parsed["success_values"],
+        failure_values=parsed["failure_values"],
+        max_polls=max_polls,
+        interval_seconds=float(interval),
+    )
 
 
 def load_post_actions(path: str) -> list[PostAction]:
@@ -1034,7 +1209,10 @@ def load_post_actions(path: str) -> list[PostAction]:
         seen_action_names.add(name)
         unknown = sorted(set(item) - set(_ACTION_KEYS))
         if unknown:
-            raise ConfigError(f"action {name!r} has unknown key(s) {unknown}: allowed are name, url, body and expect")
+            raise ConfigError(
+                f"action {name!r} has unknown key(s) {unknown}: allowed are name, url, body, expect, "
+                "protected_response_fields and async_operation"
+            )
         url = item.get("url")
         if not isinstance(url, str) or "{id}" not in url:
             raise ConfigError(f"action {name!r} needs a 'url' that contains {{id}}, for example "
@@ -1043,13 +1221,28 @@ def load_post_actions(path: str) -> list[PostAction]:
         body = item.get("body", {})
         if not isinstance(body, dict):
             raise ConfigError(f"action {name!r}: 'body' must be a JSON object")
-        expect = item.get("expect")
-        if not isinstance(expect, dict) or not expect:
-            raise ConfigError(f"action {name!r} needs an 'expect' object with the owner's record fields and values that "
-                              'show the action took effect, for example {"status": "cancelled"}')
+        expect = item.get("expect", {})
+        if not isinstance(expect, dict):
+            raise ConfigError(f"action {name!r}: 'expect' must be a JSON object")
         if any(value is None for value in expect.values()):
             raise ConfigError(f"action {name!r}: 'expect' values must not be null: the record must show a concrete value")
-        out.append(PostAction(name, url, body, expect))
+        protected_fields = item.get("protected_response_fields", [])
+        if (not isinstance(protected_fields, list) or len(protected_fields) > 32
+                or any(not isinstance(path, str) or not _ACTION_FIELD_PATH.fullmatch(path)
+                       for path in protected_fields)
+                or len(set(protected_fields)) != len(protected_fields)):
+            raise ConfigError(f"action {name!r}: 'protected_response_fields' must be a list of up to 32 unique "
+                              "dotted JSON paths, for example ['profile.email']")
+        async_policy = None
+        if "async_operation" in item:
+            if not expect:
+                raise ConfigError(f"action {name!r}: async_operation requires a non-empty 'expect' object so the "
+                                  "completed operation can be verified against the owner's resource")
+            async_policy = _load_async_operation_policy(item["async_operation"], name)
+        if not expect and not protected_fields:
+            raise ConfigError(f"action {name!r} needs either a non-empty 'expect' object or "
+                              "'protected_response_fields' for a response-only check")
+        out.append(PostAction(name, url, body, expect, tuple(protected_fields), async_policy))
     return out
 
 
@@ -1058,122 +1251,6 @@ def load_post_actions(path: str) -> list[PostAction]:
 # Heuristic ownership inference from an OpenAPI document: who owns what,
 # guessed from path nesting and response schema field names. This is a
 # starting point for the checks below, not a verified data model.
-
-_OWNERSHIP_FIELD_HINTS = set(OWNER_FIELDS_DEFAULT)
-
-
-def _singular(word: str) -> str:
-    if word.endswith("ies") and len(word) > 3:
-        return word[:-3] + "y"
-    if word.endswith("ses"):
-        return word[:-2]
-    if word.endswith("s") and not word.endswith("ss"):
-        return word[:-1]
-    return word
-
-
-def _resource_name_from_path(path: str) -> str | None:
-    segments = [s for s in path.split("/") if s]
-    for seg in reversed(segments):
-        if not (seg.startswith("{") and seg.endswith("}")):
-            return _singular(seg).capitalize()
-    return None
-
-
-def _resolve_schema(doc: dict[str, Any], node: Any) -> dict[str, Any]:
-    hops = 0
-    while isinstance(node, dict) and "$ref" in node and hops < 10:
-        ref = node["$ref"]
-        if not ref.startswith("#/"):
-            return node
-        cur: Any = doc
-        for part in ref[2:].split("/"):
-            cur = cur.get(part, {}) if isinstance(cur, dict) else {}
-        node = cur
-        hops += 1
-    return node if isinstance(node, dict) else {}
-
-
-def _response_schema(doc: dict[str, Any], operation: dict[str, Any]) -> dict[str, Any]:
-    responses = operation.get("responses", {}) if isinstance(operation, dict) else {}
-    for code in ("200", "201", "default"):
-        resp = responses.get(code)
-        if not isinstance(resp, dict):
-            continue
-        content = resp.get("content", {})
-        if not isinstance(content, dict):
-            continue
-        for media in content.values():
-            if isinstance(media, dict) and media.get("schema"):
-                return _resolve_schema(doc, media["schema"])
-    return {}
-
-
-def infer_resource_graph(doc: dict[str, Any]) -> dict[str, Any]:
-    """Infer resource types and ownership relationships from an OpenAPI document.
-
-    Reads path nesting (e.g. /users/{user_id}/orders) and response schema field
-    names (e.g. user_id on an Order) to guess who owns what. Heuristic, not a
-    verified data model -- sanity-check the graph against the real API before
-    relying on it.
-    """
-    resources: dict[str, dict[str, Any]] = {}
-    edges: list[dict[str, str]] = []
-
-    for path, item in doc.get("paths", {}).items():
-        if not isinstance(item, dict):
-            continue
-        segments = [s for s in path.split("/") if s]
-        param_segments = [s[1:-1] for s in segments if s.startswith("{") and s.endswith("}")]
-        name = _resource_name_from_path(path)
-        if not name:
-            continue
-        res = resources.setdefault(name, {"paths": [], "id_params": set(), "owner_fields": set()})
-        res["paths"].append(path)
-        if param_segments:
-            res["id_params"].add(param_segments[-1])
-
-        if param_segments:
-            first_param = "{" + param_segments[0] + "}"
-            prior_segments = segments[:segments.index(first_param)]
-            parent = _resource_name_from_path("/" + "/".join(prior_segments)) if prior_segments else None
-            if parent and parent != name:
-                edges.append({"from": parent, "to": name, "via": param_segments[0], "relation": "owns"})
-
-        for method, operation in item.items():
-            if method.lower() not in {"get", "post", "put", "patch", "delete"}:
-                continue
-            schema = _response_schema(doc, operation if isinstance(operation, dict) else {})
-            props = schema.get("properties", {}) if isinstance(schema, dict) else {}
-            if not isinstance(props, dict):
-                continue
-            id_params_lower = {p.lower() for p in res["id_params"]}
-            for prop in props:
-                fl = prop.lower()
-                if fl in _OWNERSHIP_FIELD_HINTS or (fl.endswith("_id") and fl not in id_params_lower):
-                    res["owner_fields"].add(prop)
-
-    for res in resources.values():
-        res["paths"] = sorted(set(res["paths"]))
-        res["id_params"] = sorted(res["id_params"])
-        res["owner_fields"] = sorted(res["owner_fields"])
-
-    return {"resources": resources, "relationships": edges}
-
-
-def format_graph(graph: dict[str, Any]) -> str:
-    lines = ["Resource graph (heuristic, derived from OpenAPI -- verify before relying on it):", ""]
-    for name, info in sorted(graph["resources"].items()):
-        owner_bit = f"  owner fields: {', '.join(info['owner_fields'])}" if info["owner_fields"] else ""
-        id_bit = ", ".join(info["id_params"]) or "-"
-        lines.append(f"  {name:12} paths={len(info['paths']):<3} id_params={id_bit}{owner_bit}")
-    if graph["relationships"]:
-        lines.append("")
-        lines.append("Relationships:")
-        for e in graph["relationships"]:
-            lines.append(f"  {e['from']} --{e['relation']}--> {e['to']}  (via {e['via']})")
-    return "\n".join(lines)
-
 
 # --- Authorization engine -------------------------------------------------------
 #
@@ -1192,13 +1269,62 @@ _RESOURCE_ID_KEYS = ("id", "orderId", "order_id", "resource_id", "uuid")
 _active_id_keys: tuple[str, ...] = _RESOURCE_ID_KEYS
 
 
+def _identifier_path_parts(path: str) -> tuple[str, ...]:
+    """Parse a top-level field name, dotted object path, or RFC 6901 JSON Pointer.
+
+    Array traversal is intentionally unsupported: an identifier must be a stable field in an object, not an
+    index whose meaning can change when a collection is reordered.
+    """
+    if not isinstance(path, str) or not path or len(path) > 512:
+        raise ConfigError("--id-field must be a non-empty field name, dotted path, or JSON Pointer (max 512 chars)")
+    if path.startswith("/"):
+        raw_parts = path[1:].split("/")
+        parts: list[str] = []
+        for part in raw_parts:
+            # RFC 6901 permits only ~0 and ~1 escapes.
+            if re.search(r"~(?![01])", part):
+                raise ConfigError("--id-field contains an invalid JSON Pointer escape")
+            parts.append(part.replace("~1", "/").replace("~0", "~"))
+    else:
+        parts = path.split(".")
+    if not parts or len(parts) > 16 or any(not part for part in parts):
+        raise ConfigError("--id-field must contain 1 to 16 non-empty object-field segments")
+    return tuple(parts)
+
+
+def _identifier_value(body: Any, field_path: str) -> Any:
+    """Read a scalar resource identifier from a bounded object path; do not traverse arrays."""
+    try:
+        parts = _identifier_path_parts(field_path)
+    except ConfigError:
+        return None
+    current = body
+    for part in parts:
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    if current is None or isinstance(current, (dict, list, bool)):
+        return None
+    if isinstance(current, str) and not current.strip():
+        return None
+    return current
+
+
 @contextlib.contextmanager
 def resource_id_field(name: str | None):
-    """For one run: the response field that carries the resource id (--id-field), instead of the default names.
-    The setting is process-wide while the run lasts, and is restored afterwards."""
+    """For one run, select the response identifier field/path instead of the default top-level names.
+
+    ``name`` accepts a top-level key (``book_title``), dotted object path (``metadata.resource.key``), or
+    RFC 6901 JSON Pointer (``/metadata/resource/key``). Array indexes are deliberately not supported.
+    The setting is process-wide while the run lasts, and is restored afterwards.
+    """
     global _active_id_keys
     previous = _active_id_keys
-    _active_id_keys = (name,) if name else _RESOURCE_ID_KEYS
+    if name is not None:
+        _identifier_path_parts(name)  # validate before any request can be sent
+        _active_id_keys = (name,)
+    else:
+        _active_id_keys = _RESOURCE_ID_KEYS
     try:
         yield
     finally:
@@ -1208,13 +1334,19 @@ _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _STATEFUL_VERBS = ("GET", "PATCH", "PUT", "DELETE")
 
 
-def _safe_json(fp: ResponseFP) -> Any:
-    if not fp.truncated and not fp.decode_error and fp.body and "json" in fp.content_type.lower():
+def _safe_json_result(fp: ResponseFP) -> tuple[Any, bool]:
+    """Parse a complete bounded JSON response; partial ranges are never parsed as whole documents."""
+    if not fp.partial_response and not fp.truncated and not fp.decode_error and fp.body and "json" in fp.content_type.lower():
         try:
-            return json.loads(fp.body)
+            return json.loads(fp.body), True
         except (json.JSONDecodeError, RecursionError):
-            return None
-    return None
+            return None, False
+    return None, False
+
+
+def _safe_json(fp: ResponseFP) -> Any:
+    # Compatibility wrapper for call sites that only need the parsed value.
+    return _safe_json_result(fp)[0]
 
 
 def _ok(fp: ResponseFP) -> bool:
@@ -1243,12 +1375,18 @@ def _with_id(template: str, resource_id: str | None) -> str:
 
 def _json_field(value: Any, dotted_path: str) -> Any:
     """Read a simple dotted path from JSON without guessing through arrays or missing keys."""
+    found, result = _json_field_present(value, dotted_path)
+    return result if found else None
+
+
+def _json_field_present(value: Any, dotted_path: str) -> tuple[bool, Any]:
+    """Resolve a dotted object path and preserve the difference between a missing key and JSON null."""
     current = value
     for part in dotted_path.split("."):
         if not part or not isinstance(current, dict) or part not in current:
-            return None
+            return False, None
         current = current[part]
-    return current
+    return True, current
 
 
 def bind_principal_owner_field(identities: list[Identity], field_name: str) -> list[Identity]:
@@ -1332,8 +1470,8 @@ def _url_variant_templates(template: str, owner: Identity, accessor: Identity) -
 
 
 def _unwrap(body: Any) -> Any:
-    """Look through a single envelope such as {"data": {...}} when the top level carries no id of its own."""
-    if isinstance(body, dict) and not any(k in body for k in _active_id_keys):
+    """Look through a single envelope when the top level carries no configured identifier."""
+    if isinstance(body, dict) and not any(_identifier_value(body, key) is not None for key in _active_id_keys):
         for key in _ENVELOPE_KEYS:
             if isinstance(body.get(key), dict):
                 return body[key]
@@ -1341,8 +1479,10 @@ def _unwrap(body: Any) -> Any:
 
 
 def _identifies(body: Any, resource_id: str) -> bool:
-    return isinstance(body, dict) and any(
-        key in body and str(body[key]) == str(resource_id) for key in _active_id_keys)
+    if not isinstance(body, dict):
+        return False
+    return any(str(value) == str(resource_id) for key in _active_id_keys
+               if (value := _identifier_value(body, key)) is not None)
 
 
 def _informative(value: Any) -> bool:
@@ -1362,6 +1502,9 @@ class Judgement:
     severity: str = "info"
     confidence: str = "low"
     reasons: list[str] = field(default_factory=list)
+    # Safe attribution metadata describes why a response could (or could not) be linked to the requested
+    # resource. It contains counts/booleans, never response values or raw identifiers.
+    attribution: dict[str, Any] = field(default_factory=dict)
 
 
 def _owner_value_matches(owner: Identity, field_name: str, actual: Any, expected: Any) -> bool:
@@ -1395,9 +1538,10 @@ def evaluate_authorization_policy(policy: AuthorizationPolicy, owner: Identity, 
                                   owner_body: Any) -> tuple[str, str]:
     """Return (allow|deny|unknown, reason) for accessor's read of owner's resource.
 
-    Explicit allow rules are evaluated first: application roles, public visibility, then a shared-with principal.
-    Otherwise the owner's record must identify its owner and agree with the verified principal_id. A missing or
-    contradictory baseline is unknown, never an inferred denial.
+    Explicit allow rules are evaluated first: application roles, public visibility, and a shared-with principal.
+    If a scope field is configured, the resource must agree with the owner's declared scope; a matching accessor
+    scope allows the read and a different scope denies it. Otherwise the owner's record must identify its owner and
+    agree with the verified principal_id. Missing or contradictory evidence is unknown, never an inferred denial.
     """
     body = _unwrap(owner_body)
     if not isinstance(body, dict):
@@ -1420,6 +1564,24 @@ def evaluate_authorization_policy(policy: AuthorizationPolicy, owner: Identity, 
             return "unknown", f"{policy.shared_with_field} is not a list of principal IDs"
         if any(_policy_id_equal(value, accessor.principal_id) for value in shared):
             return "allow", f"accessor principal is listed in {policy.shared_with_field}"
+
+    if policy.scope_field:
+        field_name = policy.scope_field
+        resource_scope = body.get(field_name)
+        owner_scope = owner.scope_values.get(field_name)
+        accessor_scope = accessor.scope_values.get(field_name)
+        def valid_scope(value: Any) -> bool:
+            return (not isinstance(value, bool) and isinstance(value, (str, int, float)) and
+                    (not isinstance(value, str) or bool(value.strip())))
+
+        if not all(valid_scope(value) for value in (resource_scope, owner_scope, accessor_scope)):
+            return "unknown", f"resource or identity scope value for {field_name!r} is missing or invalid"
+        if not (_policy_id_equal(resource_scope, owner_scope)):
+            return "unknown", (f"resource {field_name!r} does not match the declared scope of owner identity "
+                                f"{owner.name!r}")
+        if _policy_id_equal(resource_scope, accessor_scope):
+            return "allow", f"accessor and resource share the declared scope in {field_name!r}"
+        return "deny", f"resource is outside the accessor's declared scope in {field_name!r}"
 
     if policy.owner_field not in body:
         return "unknown", f"owner field {policy.owner_field!r} is absent from the owner's baseline"
@@ -1470,7 +1632,11 @@ def _judge_record(resource_id: str, owner: Identity, owner_body: Any, body: Any,
         if meaningful_values:
             return Judgement("undetermined", reasons=[
                 "the accessor received a status-only or state-only representation without a resource identifier; "
-                "the field may be harmless metadata or a partial disclosure and requires manual review"])
+                "the field may be harmless metadata or a partial disclosure and requires manual review"],
+                attribution={"status": "path_bound_partial_candidate", "resource_reference": "requested_path",
+                             "response_identifier_present": False, "owner_field_matches": len(field_hits),
+                             "declared_owner_matches": len(declared_hits), "exact_representation_match": identical,
+                             "ownership_established": False})
     # A successful response that contains only a subset of the owner's fields can still disclose
     # a fragment of the record even when it omits the resource ID and ownership fields. A single
     # common field (for example status="shipped") is deliberately only an undetermined review lead.
@@ -1481,7 +1647,11 @@ def _judge_record(resource_id: str, owner: Identity, owner_body: Any, body: Any,
             return Judgement("undetermined", reasons=[
                 "the response is a partial field subset of the owner's record (matching fields: "
                 + ", ".join(sorted(matching_fields))
-                + "); the disclosed fragment may be intentional or sensitive and needs manual review"])
+                + "); the disclosed fragment may be intentional or sensitive and needs manual review"],
+                attribution={"status": "path_bound_partial_candidate", "resource_reference": "requested_path",
+                             "response_identifier_present": False, "owner_field_matches": len(field_hits),
+                             "declared_owner_matches": len(declared_hits), "exact_representation_match": False,
+                             "matching_field_count": len(matching_fields), "ownership_established": False})
     if identifies:
         if empty and identical and not owner.owner_values:
             return Judgement("undetermined", reasons=[
@@ -1494,12 +1664,25 @@ def _judge_record(resource_id: str, owner: Identity, owner_body: Any, body: Any,
         return Judgement("leak", "high", "medium", reasons)
     if field_hits and identical:
         return Judgement("leak", "high", "medium", [
-            "the body has no id for the requested resource, but it is an identical copy of the owner's record"]
-            + reasons)
+            "the body has no id for the requested resource, but an owner-field match and an identical representation "
+            "corroborate the record"] + reasons,
+            attribution={"status": "corroborated_without_response_identifier", "resource_reference": "requested_path",
+                         "response_identifier_present": False, "owner_field_matches": len(field_hits),
+                         "declared_owner_matches": len(declared_hits), "exact_representation_match": True,
+                         "ownership_established": True})
     if corroborated:
-        return Judgement("undetermined", reasons=[
-            "owner data without an identifier for the requested resource, so the record returned cannot be "
-            "attributed"] + reasons)
+        exact_without_owner_metadata = identical and not field_hits and not declared_hits
+        reason = ("the accessor returned an exact copy for the explicitly requested path resource, but neither the "
+                  "response identifier nor an owner field is available; this is a resource-match candidate only and "
+                  "could represent a public/shared record" if exact_without_owner_metadata else
+                  "owner data has no response identifier for the requested resource; available context is not enough "
+                  "to establish ownership")
+        return Judgement("undetermined", reasons=[reason] + reasons,
+            attribution={"status": "path_bound_exact_candidate" if exact_without_owner_metadata else
+                         "unresolved_without_response_identifier", "resource_reference": "requested_path",
+                         "response_identifier_present": False, "owner_field_matches": len(field_hits),
+                         "declared_owner_matches": len(declared_hits), "exact_representation_match": identical,
+                         "ownership_established": False})
     return Judgement("none")
 
 
@@ -1621,13 +1804,18 @@ def _response_intelligence(fp: ResponseFP) -> dict[str, Any]:
     """Small, non-content metadata suitable for safe reports and request trails."""
     kind = _body_kind(fp)
     info: dict[str, Any] = {"media_kind": kind}
+    if fp.partial_response:
+        info["response_completeness"] = "partial"
+        info["partial_response"] = True
     if fp.detected_format:
         info["detected_format"] = fp.detected_format
-    if kind in BINARY_KINDS and fp.body_sha256 and not fp.truncated:
+    if kind in BINARY_KINDS and fp.body_sha256 and not fp.truncated and not fp.partial_response:
         info["sha256_prefix"] = fp.body_sha256[:16]
         info["decoded_bytes"] = fp.decoded_size
     if fp.image_dimensions:
         info["image_dimensions"] = list(fp.image_dimensions)
+    if fp.binary_analysis:
+        info["binary_analysis"] = dict(fp.binary_analysis)
     if fp.decoded_content_encoding and fp.decoded_content_encoding.lower() not in ("identity",):
         info["content_encoding"] = fp.decoded_content_encoding
     if fp.decode_error:
@@ -1653,7 +1841,8 @@ def _similarity(a: str, b: str) -> float:
 
 
 def _owner_text_ok(fp: ResponseFP, resource_id: str) -> bool:
-    return _ok(fp) and not fp.truncated and bool(fp.body.strip()) and _mentions(fp.body, resource_id)
+    return (_ok(fp) and not fp.partial_response and not fp.truncated
+            and bool(fp.body.strip()) and _mentions(fp.body, resource_id))
 
 
 _DYNAMIC_FIELD_NAMES = {
@@ -1696,6 +1885,9 @@ def _normalize_dynamic_text(value: str) -> str:
 
 
 def _judge_text(resource_id: str, owner_text: str, fp: ResponseFP) -> Judgement:
+    if fp.partial_response:
+        return Judgement("undetermined", reasons=[
+            "the server returned a partial HTTP representation, so the received text cannot be compared as a complete page"])
     if fp.truncated:
         return Judgement("undetermined", reasons=[
             "the response exceeded the configured body limit and was truncated, so its full contents could not be compared"] )
@@ -1732,7 +1924,9 @@ def _judge_binary(resource_id: str, owner_fp: ResponseFP, fp: ResponseFP) -> Jud
     if not fp.size:
         return Judgement("none")
     owner_kind, accessor_kind = _body_kind(owner_fp), _body_kind(fp)
-    complete = (not fp.truncated and not owner_fp.truncated and not fp.decode_error and not owner_fp.decode_error
+    complete = (not fp.partial_response and not owner_fp.partial_response
+                and not fp.truncated and not owner_fp.truncated
+                and not fp.decode_error and not owner_fp.decode_error
                 and bool(owner_fp.body_sha256) and bool(fp.body_sha256)
                 and bool(owner_fp.decoded_size) and bool(fp.decoded_size))
     byte_identical = (complete and owner_kind == accessor_kind
@@ -1748,6 +1942,9 @@ def _judge_binary(resource_id: str, owner_fp: ResponseFP, fp: ResponseFP) -> Jud
     # owner payload above is still surfaced for human review, just as a text response carrying a record would be.
     if not _ok(fp):
         return Judgement("none")
+    if fp.partial_response or owner_fp.partial_response:
+        return Judgement("undetermined", reasons=[
+            "one or both binary responses are partial HTTP representations, so a complete file comparison is unavailable"])
     if fp.truncated or owner_fp.truncated:
         return Judgement("undetermined", reasons=[
             "one or both binary responses were truncated, so a complete content comparison is unavailable"])
@@ -1773,6 +1970,9 @@ def _judge_unevaluated(resource_id: str, owner_kind: str, fp: ResponseFP) -> Jud
     """
     if not _ok(fp) or not fp.size:
         return Judgement("none")
+    if fp.partial_response:
+        return Judgement("undetermined", reasons=[
+            "the server returned a partial HTTP representation, so the response cannot be evaluated as a complete resource"])
     if fp.decode_error:
         return Judgement("undetermined", reasons=[
             f"the response could not be decoded safely ({fp.decode_error}); the tool will not interpret its bytes as a record"])
@@ -1796,7 +1996,7 @@ def _judge_unevaluated(resource_id: str, owner_kind: str, fp: ResponseFP) -> Jud
 
 
 def _owner_baseline_ok(fp: ResponseFP, body: Any, resource_id: str, collection: bool) -> bool:
-    if not _ok(fp) or fp.truncated or fp.decode_error:
+    if not _ok(fp) or fp.partial_response or fp.truncated or fp.decode_error:
         return False
     if collection:
         return body is not None and isinstance(body, list) and any(_identifies(i, resource_id) for i in body)
@@ -1814,6 +2014,8 @@ def _incomplete(owner: Identity, resource_id: str, url: str, method: str, fp: Re
     kind = _body_kind(fp)
     if not _ok(fp):
         why = f"the owner's own request returned HTTP {fp.status}"
+    elif fp.partial_response:
+        why = "the owner's server returned a partial HTTP representation, so a complete resource baseline is unavailable"
     elif fp.truncated:
         why = "the owner's response exceeded the configured response-size limit and was truncated"
     elif fp.decode_error:
@@ -1852,6 +2054,8 @@ def _judgement_findings(j: Judgement, owner: Identity, accessor: Identity, resou
                "accessing_identity": accessor.name, "resource_id": resource_id,
                "http_status": fp.status, "response_bytes": fp.size,
                "response_intelligence": _response_intelligence(fp)}
+    if j.attribution:
+        details["resource_attribution"] = dict(j.attribution)
     if j.verdict == "leak":
         what = "a successful response" if _ok(fp) else f"HTTP {fp.status}, and the body still carries the record"
         return [Finding(
@@ -2119,7 +2323,7 @@ def _print_recheck(run: dict[str, Any]) -> None:
 def _entry(kind: str, verb: str, url: str, fp: ResponseFP, rid: str | None, owner: Identity,
            actor: Identity | None) -> dict[str, Any]:
     return {"kind": kind, "verb": verb, "url": url, "status": fp.status, "size": fp.size,
-            "truncated": fp.truncated, "owner": owner.name,
+            "truncated": fp.truncated, "partial_response": fp.partial_response, "owner": owner.name,
             "accessed_by": actor.name if actor else None, "resource_id": rid}
 
 
@@ -2314,6 +2518,52 @@ class _Attempt:
     timeout: float
     trail: list[dict[str, Any]]
     recheck: bool
+    workflow_state_field: str | None = None
+    workflow_observations: list[dict[str, Any]] | None = None
+
+
+def _capture_workflow_observation(resource_id: str, actor: Identity, operation: str,
+                                  before_resource: Any, operation_response: ResponseFP,
+                                  after_response: ResponseFP, state_field: str | None,
+                                  observations: list[dict[str, Any]] | None) -> None:
+    """Record only the state field seen in owner-side reads; never infer state from HTTP status alone."""
+    if not state_field or observations is None:
+        return
+    before_body = _unwrap(before_resource)
+    after_raw, after_json_valid = _safe_json_result(after_response)
+    after_is_absent = after_response.status in (404, 410)
+    after_is_present = _ok(after_response) and not after_response.partial_response and after_json_valid
+    after_body = _unwrap(after_raw) if after_is_present else None
+    before_state = extract_workflow_state(before_body, state_field)
+    after_state = extract_workflow_state(after_body, state_field)
+    after_presence: bool | None = (False if after_is_absent else
+                                   True if after_is_present else None)
+    state_diff = diff_resource_state(
+        before_body, after_body, before_present=True, after_present=after_presence)
+
+    if before_state is None or after_state is None:
+        outcome = "unknown"
+        before_state = before_state or "unknown"
+        after_state = after_state or "unknown"
+    elif operation_response.status in (401, 403):
+        outcome = "denied"
+    elif before_state != after_state:
+        # The authoritative owner read shows the state changed, even if the write response was unusual.
+        outcome = "applied"
+    else:
+        # A 2xx with no state change can be a no-op or an operation on another property.
+        outcome = "unknown"
+
+    observations.append({
+        "resource_id": resource_id,
+        "principal": actor.name,
+        "roles": list(actor.roles),
+        "operation": operation,
+        "from": before_state,
+        "to": after_state,
+        "outcome": outcome,
+        "state_diff": state_diff,
+    })
 
 
 def _judge_write(att: _Attempt, verb: str, url: str, fp: ResponseFP, after_fp: ResponseFP,
@@ -2328,6 +2578,11 @@ def _judge_write(att: _Attempt, verb: str, url: str, fp: ResponseFP, after_fp: R
                "response_bytes": fp.size,
                "workflow": "create-then-action" if action else "create-then-cross-access",
                **({"action": action} if action else {})}
+    if after_fp.partial_response:
+        return [_write_undetermined(
+            verb, url, att.creator, att.attacker, att.rid,
+            "the owner's verification read returned a partial HTTP representation, so the operation's effect "
+            "cannot be confirmed from a complete resource state", action=action)]
     if visible(after_fp):
         effect = "the resource is gone" if verb == "DELETE" else "the change is visible in the owner's record"
         target = "this action" if action else "this verb"
@@ -2373,11 +2628,161 @@ def _judge_write(att: _Attempt, verb: str, url: str, fp: ResponseFP, after_fp: R
     return []
 
 
-def _action_attempt(action: PostAction, url: str, pre: Any, att: _Attempt) -> list[Finding]:
+def _action_response_disclosure(action: PostAction, url: str, pre: Any, fp: ResponseFP,
+                                att: _Attempt) -> tuple[Finding | None, str | None]:
+    """Compare explicitly protected owner fields with one accessor POST response, without retaining field values.
+
+    A POST can return private data while leaving the resource unchanged. This check is opt-in per field path and
+    never repeats the POST. Missing, partial, truncated, malformed or non-scalar evidence remains undetermined.
+    """
+    if not action.protected_response_fields:
+        return None, None
+
+    baseline_values: dict[str, Any] = {}
+    unavailable = 0
+    for path in action.protected_response_fields:
+        present, value = _json_field_present(pre, path)
+        # Nulls and compound values are intentionally not used as equality tokens: they are too weak or ambiguous.
+        if not present or value is None or not isinstance(value, (str, int, float, bool)):
+            unavailable += 1
+            continue
+        baseline_values[path] = value
+
+    if not fp.body and fp.size == 0 and not fp.partial_response and not fp.truncated and not fp.decode_error:
+        # A complete empty response (for example HTTP 204) contains no JSON field values to disclose.
+        return None, None
+    response_value, response_valid = _safe_json_result(fp)
+    if fp.partial_response or fp.truncated or fp.decode_error or not response_valid:
+        return None, "the action response was not a complete, valid JSON representation"
+    response_value = _unwrap(response_value)
+
+    matches = 0
+    compared = 0
+    for path, expected in baseline_values.items():
+        present, observed = _json_field_present(response_value, path)
+        if not present or observed is None or not isinstance(observed, (str, int, float, bool)):
+            continue
+        compared += 1
+        if type(observed) is type(expected) and observed == expected:
+            matches += 1
+
+    if matches:
+        finding = Finding(
+            check="stateful-authorization-boundary", severity="high", confidence="high", score=90.0,
+            evidence=[
+                f"'{att.attacker.name}' invoked POST action '{action.name}' for a resource owned by "
+                f"'{att.creator.name}' (HTTP {fp.status})",
+                f"the response contained {matches} explicitly protected field value(s) matching the owner's "
+                "pre-action resource snapshot",
+                "field names and values are omitted; the POST was sent once and was not replayed",
+                "expected: a non-owner action response must not disclose protected values from another identity's "
+                "resource",
+            ],
+            recommendation=("Enforce object-level authorization before constructing the action response. Review the "
+                            "explicit protected_response_fields configuration and verify the endpoint with a "
+                            "separate read-only check; do not replay a potentially state-changing POST."),
+            endpoint=url, method="POST", status="confirmed",
+            details={
+                "class": "BOLA / Broken Object Level Authorization",
+                "owner_identity": att.creator.name,
+                "accessing_identity": att.attacker.name,
+                "resource_id": att.rid,
+                "action": action.name,
+                "http_status": fp.status,
+                "response_bytes": fp.size,
+                "evidence_kind": "response_data_disclosure",
+                "protected_response_fields_configured": len(action.protected_response_fields),
+                "protected_response_fields_matched": matches,
+                "protected_response_fields_unavailable": unavailable,
+                "post_replayed": False,
+            },
+        )
+        return finding, None
+
+    if unavailable or compared < len(baseline_values):
+        return None, ("one or more configured protected fields were absent from the owner baseline or the action "
+                      "response, so the response-only comparison was incomplete")
+    return None, None
+
+
+def _safe_operation_log_url(url: str) -> str:
+    """Log only the same-origin host; operation paths and queries can be opaque bearer capabilities."""
+    try:
+        parts = urlsplit(url)
+        return urlunsplit((parts.scheme, parts.netloc, "/<redacted-operation-resource>", "", ""))
+    except ValueError:
+        return "<redacted-operation-url>"
+
+
+def _async_operation_location(post_url: str, fp: ResponseFP) -> tuple[str | None, str | None]:
+    location = fp.header_values.get("location")
+    if not isinstance(location, str) or not location.strip() or len(location) > 4096:
+        return None, "the HTTP 202 response did not include a usable Location header"
+    if any(ord(ch) < 32 for ch in location):
+        return None, "the HTTP 202 Location header contained control characters"
+    try:
+        target = urljoin(post_url, location.strip())
+        parts = urlsplit(target)
+    except ValueError:
+        return None, "the HTTP 202 Location header was not a valid URL"
+    if (not same_origin(post_url, target) or parts.username or parts.password or parts.fragment
+            or not parts.path.startswith("/")):
+        return None, "the HTTP 202 Location target was not a safe same-origin operation URL"
+    try:
+        _check_scheme_and_host(target)
+    except ConfigError:
+        return None, "the HTTP 202 Location target was outside the configured host scope"
+    return target, None
+
+
+def _poll_async_operation(action: PostAction, post_url: str, post_response: ResponseFP,
+                          att: _Attempt) -> tuple[str, int, str]:
+    """Poll a same-origin Location resource using bounded GETs; never replay the triggering POST."""
+    policy = action.async_operation
+    if policy is None:
+        return "not_configured", 0, ""
+    operation_url, location_error = _async_operation_location(post_url, post_response)
+    if operation_url is None:
+        return "incomplete", 0, location_error or "operation Location was unavailable"
+
+    for poll_number in range(1, policy.max_polls + 1):
+        if poll_number > 1 and policy.interval_seconds:
+            if _REQUEST_BUDGET is not None:
+                _REQUEST_BUDGET.check_deadline()
+                remaining = _REQUEST_BUDGET.deadline - time.monotonic()
+                if policy.interval_seconds >= remaining:
+                    return "pending_timeout", poll_number - 1, "the scan deadline would expire before the next poll"
+            time.sleep(policy.interval_seconds)
+        try:
+            poll_fp = request("GET", operation_url, att.attacker.headers, timeout=att.timeout)
+        except TransportError:
+            return "incomplete", poll_number - 1, "the operation status endpoint could not be read"
+        att.trail.append(_entry("async_poll", "GET", _safe_operation_log_url(operation_url), poll_fp,
+                                att.rid, att.creator, att.attacker))
+        if poll_fp.status not in (200, 202) or poll_fp.partial_response or poll_fp.truncated or poll_fp.decode_error:
+            return "incomplete", poll_number, "the operation status response was not a complete HTTP 200/202 response"
+        status_document, valid = _safe_json_result(poll_fp)
+        if not valid or not isinstance(status_document, dict):
+            return "incomplete", poll_number, "the operation status response was not a complete JSON object"
+        found, raw_state = _json_field_present(status_document, policy.status_field)
+        if not found or not isinstance(raw_state, str) or not raw_state.strip():
+            return "incomplete", poll_number, "the configured operation status field was missing or invalid"
+        state = raw_state.strip().casefold()
+        if state in policy.success_values:
+            return "completed", poll_number, ""
+        if state in policy.failure_values:
+            return "failed", poll_number, ""
+        if state not in policy.pending_values:
+            return "unknown", poll_number, "the operation returned a status not declared in the policy"
+    return "pending_timeout", policy.max_polls, "the operation remained pending after the configured poll limit"
+
+
+def _action_attempt(action: PostAction, url: str, pre: Any, att: _Attempt,
+                    pre_raw: Any | None = None) -> list[Finding]:
     """One POST sub-action, sent once as the accessor. It has taken effect when the owner's record shows action.expect
     after the request and did not show it before. A record that already shows it cannot show the effect: then no request
     is sent and the result is undetermined."""
-    if _already(pre, action.expect):
+    if action.expect and _already(pre, action.expect):
         return [_write_undetermined("POST", url, att.creator, att.attacker, att.rid,
                                     f"the owner's record already shows the result of '{action.name}' before any "
                                     "request, so its effect cannot be seen. No request was sent", action=action.name)]
@@ -2385,15 +2790,70 @@ def _action_attempt(action: PostAction, url: str, pre: Any, att: _Attempt) -> li
     fp = request("POST", url, {**att.attacker.headers, "Content-Type": "application/json"},
                  data=json.dumps(body).encode(), timeout=att.timeout)
     att.trail.append({**_entry("attempt", "POST", url, fp, att.rid, att.creator, att.attacker), "action": action.name})
-    after_fp = _owner_read(att.creator, att.creator_url, att.rid, att.attacker, att.timeout, att.trail)
-    return _judge_write(att, "POST", url, fp, after_fp,
-                        lambda read: _applied(pre, _unwrap(_safe_json(read)), action.expect),
-                        what=f"action '{action.name}' (POST, body {json.dumps(body)})", action=action.name)
+    response_finding, response_uncertainty = _action_response_disclosure(action, url, pre, fp, att)
+    findings: list[Finding] = [response_finding] if response_finding is not None else []
+    async_outcome = "not_used"
+    async_polls = 0
+    async_note = ""
+    if action.expect and fp.status == 202 and action.async_operation is not None:
+        async_outcome, async_polls, async_note = _poll_async_operation(action, url, fp, att)
+        async_details = {"outcome": async_outcome, "polls": async_polls, "post_replayed": False}
+        for finding in findings:
+            details = dict(finding.details or {})
+            details["async_operation"] = async_details
+            finding.details = details
+        if async_outcome not in ("completed", "failed"):
+            uncertain = _write_undetermined(
+                "POST", url, att.creator, att.attacker, att.rid,
+                f"HTTP 202 was accepted, but the asynchronous operation could not be verified ({async_outcome}): "
+                f"{async_note or 'operation state is not terminal'}; the POST was not repeated",
+                action=action.name,
+            )
+            uncertain.details = {**(uncertain.details or {}), "async_operation": async_details}
+            findings.append(uncertain)
+            return findings
+    if action.expect:
+        # An asynchronous action is checked only after its status resource reaches a declared terminal state.
+        # The original POST is never replayed; the owner-side read verifies the resulting resource state.
+        after_fp = _owner_read(att.creator, att.creator_url, att.rid, att.attacker, att.timeout, att.trail)
+        _capture_workflow_observation(att.rid, att.attacker, action.name,
+                                      pre if pre_raw is None else pre_raw, fp, after_fp,
+                                      att.workflow_state_field, att.workflow_observations)
+        judged = _judge_write(att, "POST", url, fp, after_fp,
+                              lambda read: _applied(pre, _unwrap(_safe_json(read)), action.expect),
+                              what=f"action '{action.name}' (POST, body {json.dumps(body)})",
+                              action=action.name)
+        if action.async_operation is not None and fp.status == 202:
+            async_details = {"outcome": async_outcome, "polls": async_polls, "post_replayed": False}
+            for finding in judged:
+                details = dict(finding.details or {})
+                details["async_operation"] = async_details
+                finding.details = details
+        findings.extend(judged)
+    elif response_finding is None:
+        if response_uncertainty:
+            findings.append(_write_undetermined("POST", url, att.creator, att.attacker, att.rid,
+                                                response_uncertainty, action=action.name))
+        else:
+            findings.append(Finding(
+                check="stateful-no-effect", severity="info", confidence="medium", score=0.0,
+                evidence=[f"'{att.attacker.name}' invoked response-only POST action '{action.name}' (HTTP {fp.status}); "
+                          "none of the explicitly protected values matched the owner's pre-action snapshot"],
+                recommendation=("No response disclosure was observed for the configured fields. This response-only "
+                                "check does not assess whether the action changed server state."),
+                endpoint=url, method="POST", status="no_effect",
+                details={"action": action.name, "evidence_kind": "response_only_check",
+                         "protected_response_fields_configured": len(action.protected_response_fields),
+                         "post_replayed": False},
+            ))
+    return findings
 
 
 def _stateful_attempt(verb: str, url: str, rid: str, creator: Identity, attacker: Identity, creator_url: str,
                       owner_status: int, pre_raw: Any, pre: Any, fields: list[str], timeout: float,
-                      trail: list[dict[str, Any]], recheck: bool = True) -> list[Finding]:
+                      trail: list[dict[str, Any]], recheck: bool = True,
+                      workflow_state_field: str | None = None,
+                      workflow_observations: list[dict[str, Any]] | None = None) -> list[Finding]:
     if verb == "GET":
         fp = request("GET", url, attacker.headers, timeout=timeout)
         trail.append(_entry("attempt", "GET", url, fp, rid, creator, attacker))
@@ -2414,7 +2874,8 @@ def _stateful_attempt(verb: str, url: str, rid: str, creator: Identity, attacker
             second, creator, attacker, rid, again, url, "GET", owner_status,
             leak_check="stateful-authorization-boundary"))
         return [_confirm_on_reread(f, reproduced, kind="read") if f.check in BOLA_CHECKS else f for f in first]
-    att = _Attempt(rid, creator, attacker, creator_url, timeout, trail, recheck)
+    att = _Attempt(rid, creator, attacker, creator_url, timeout, trail, recheck,
+                   workflow_state_field, workflow_observations)
     if verb in ("PATCH", "PUT"):
         payload = _probe_payload(pre)
         if payload is None:
@@ -2428,11 +2889,15 @@ def _stateful_attempt(verb: str, url: str, rid: str, creator: Identity, attacker
                      data=json.dumps(body).encode(), timeout=timeout)
         trail.append(_entry("attempt", verb, url, fp, rid, creator, attacker))
         after_fp = _owner_read(creator, creator_url, rid, attacker, timeout, trail)
+        _capture_workflow_observation(rid, attacker, verb, pre_raw, fp, after_fp,
+                                      workflow_state_field, workflow_observations)
         return _judge_write(att, verb, url, fp, after_fp, lambda read: _effect_visible(verb, pre, payload, read),
                             what=f"{verb} {json.dumps(body)}")
     fp = request("DELETE", url, attacker.headers, timeout=timeout)
     trail.append(_entry("attempt", "DELETE", url, fp, rid, creator, attacker))
     after_fp = _owner_read(creator, creator_url, rid, attacker, timeout, trail)
+    _capture_workflow_observation(rid, attacker, "DELETE", pre_raw, fp, after_fp,
+                                  workflow_state_field, workflow_observations)
     return _judge_write(att, "DELETE", url, fp, after_fp, lambda read: _effect_visible("DELETE", pre, None, read),
                         what="DELETE")
 
@@ -2453,7 +2918,9 @@ def run_stateful_flow(collection_url: str, item_url_template: str, identities: l
                       create_body: dict[str, Any], timeout: float, allow_destructive: bool = False,
                       owner_fields: list[str] | None = None,
                       log: list[dict[str, Any]] | None = None, recheck: bool = True,
-                      actions: list[PostAction] | None = None) -> list[Finding]:
+                      actions: list[PostAction] | None = None,
+                      workflow_state_field: str | None = None,
+                      workflow_observations: list[dict[str, Any]] | None = None) -> list[Finding]:
     """Create a resource as the first identity. For every other identity and every verb, create a fresh copy
     and try the verb on it. Reads are judged like matrix reads. Writes are judged by the owner's own read
     afterwards, so neither a 2xx nor a 403 on a write is evidence on its own. Each created resource is removed
@@ -2487,11 +2954,13 @@ def run_stateful_flow(collection_url: str, item_url_template: str, identities: l
                 pre = _unwrap(pre_raw)
                 if _ok(pre_fp) and _identifies(pre, rid):
                     if isinstance(attempt, PostAction):
-                        att = _Attempt(rid, creator, attacker, creator_url, timeout, trail, recheck)
-                        findings.extend(_action_attempt(attempt, url, pre, att))
+                        att = _Attempt(rid, creator, attacker, creator_url, timeout, trail, recheck,
+                                       workflow_state_field, workflow_observations)
+                        findings.extend(_action_attempt(attempt, url, pre, att, pre_raw))
                     else:
                         findings.extend(_stateful_attempt(attempt, url, rid, creator, attacker, creator_url,
-                                                          pre_fp.status, pre_raw, pre, fields, timeout, trail, recheck))
+                                                          pre_fp.status, pre_raw, pre, fields, timeout, trail, recheck,
+                                                          workflow_state_field, workflow_observations))
                 else:
                     findings.append(_incomplete(creator, rid, creator_url, "GET", pre_fp, False))
             finally:
@@ -2528,10 +2997,11 @@ def explain_finding(f: Finding) -> str:
 
 
 def categorize(f: Finding) -> str:
-    """The one category a result belongs to. Only 'confirmed' is ever reported as a violation."""
-    if f.check in BOLA_CHECKS:
+    """The one category a result belongs to. A BOLA check name alone is not confirmation."""
+    if f.check in BOLA_CHECKS and f.status == "confirmed":
         return "confirmed"
-    if f.status == "needs_input":
+    if f.status == "needs_input" or (f.check in BOLA_CHECKS and f.status in (
+            "needs_manual_confirmation", "not_reproduced", "not_rechecked", "second_pass_only")):
         return "undetermined"
     if f.status in ("setup_failed", "skipped"):
         return "incomplete"
@@ -2561,21 +3031,102 @@ def _calibrate_finding(finding: Finding) -> Finding:
         return finding
     details = dict(finding.details or {})
     existing = details.get("calibration")
-    if isinstance(existing, dict) and existing.get("model") == _CALIBRATION_VERSION:
+    recheck = details.get("recheck")
+    allowed_rechecks = set(_RECHECK_OUTCOMES)
+
+    # A current-looking calibration block must never bypass validation of its source
+    # outcome. Reports and Finding objects can be assembled by library callers, so
+    # malformed or unsupported recheck labels are not evidence of reproduction.
+    if "recheck" in details and (not isinstance(recheck, str) or recheck not in allowed_rechecks):
+        details["original_check"] = finding.check
+        details.pop("calibration", None)
+        details["confirmation_downgrade"] = {
+            "reason": "the supplied second-pass outcome is missing or unrecognized",
+            "recheck": "invalid",
+        }
+        details["recheck"] = "invalid"
+        finding.check = "authorization-undetermined"
+        finding.severity = "info"
+        finding.confidence = "low"
+        finding.score = 0.0
+        finding.status = "needs_input"
+        finding.evidence = [
+            "The second-pass metadata was invalid; this behavior is not confirmed.",
+            *finding.evidence,
+        ]
+        finding.recommendation = (
+            "Review the first and second observations, discard the invalid second-pass metadata, "
+            "then repeat the same authorized check before treating this as a finding."
+        )
         finding.details = details
         return finding
 
-    original_severity = finding.severity
+    if (isinstance(existing, dict) and existing.get("model") == _CALIBRATION_VERSION
+            and recheck not in ("not_reproduced", "not_rechecked", "second_pass_only")):
+        # The idempotency shortcut is safe only for a structurally consistent
+        # assessment. In particular, no-recheck outcomes cannot retain high
+        # confidence, and the recorded recheck must match the source observation.
+        expected_recheck = recheck or "not_recorded"
+        expected_basis = (
+            "the same owner/accessor/resource result reproduced on the second pass"
+            if recheck == "reproduced" else
+            "no second-pass reproduction is recorded; confidence is capped at medium"
+        )
+        score_is_finite = (isinstance(finding.score, (int, float)) and not isinstance(finding.score, bool)
+                           and math.isfinite(float(finding.score)))
+        impact_basis = ("cross_identity_response_data_disclosure"
+                        if details.get("evidence_kind") == "response_data_disclosure" else
+                        "cross_identity_read" if (finding.method or "").upper() in {"GET", "HEAD"} else
+                        "cross_identity_state_change")
+        consistent = (
+            existing.get("recheck") == expected_recheck
+            and existing.get("confidence_basis") == expected_basis
+            and existing.get("impact_basis") == impact_basis
+            and existing.get("automatic_severity_ceiling") == "high"
+            and existing.get("score_semantics") == "heuristic evidence score, not CVSS and not a business-impact score"
+            and existing.get("impact_assessed") is False
+            and existing.get("critical_not_inferred") is True
+            and _SEVERITY_RANK.get(finding.severity, 99) <= _SEVERITY_RANK["high"]
+            and (recheck == "reproduced" or finding.confidence != "high")
+            and score_is_finite
+            and (finding.confidence == "high" or float(finding.score) <= 70.0)
+        )
+        if consistent:
+            finding.details = details
+            return finding
+
+    original_severity = (existing.get("original_automated_severity", finding.severity)
+                         if isinstance(existing, dict) else finding.severity)
     if _SEVERITY_RANK.get(finding.severity, 0) > _SEVERITY_RANK["high"]:
         finding.severity = "high"
 
-    recheck = details.get("recheck")
+    if recheck in ("not_reproduced", "not_rechecked", "second_pass_only"):
+        # Do not let a stale or malformed Finding retain confirmed status when its own
+        # second-pass metadata says that the behavior was not reproduced or not checked.
+        details["original_check"] = finding.check
+        details.pop("calibration", None)
+        details["confirmation_downgrade"] = {
+            "reason": "the second-pass outcome does not support a confirmed result",
+            "recheck": recheck,
+        }
+        finding.check = "authorization-undetermined"
+        finding.severity = "info"
+        finding.confidence = "low"
+        finding.score = 0.0
+        finding.status = "needs_input"
+        finding.evidence = [
+            f"The second-pass result was {recheck}; this behavior is not confirmed.",
+            *finding.evidence,
+        ]
+        finding.recommendation = (
+            "Review the first and second observations, investigate caching, timing, rate limits, or baseline "
+            "instability, then repeat the same authorized check before treating it as a finding."
+        )
+        finding.details = details
+        return finding
+
     if recheck == "reproduced":
         confidence_basis = "the same owner/accessor/resource result reproduced on the second pass"
-    elif recheck in ("not_reproduced", "not_rechecked", "second_pass_only"):
-        confidence_basis = f"the second-pass result was {recheck}; this is not a reproducible confirmed result"
-        # These states should ordinarily already have been converted to needs_input by apply_recheck.
-        finding.confidence = "low"
     else:
         confidence_basis = "no second-pass reproduction is recorded; confidence is capped at medium"
         if _CONFIDENCE_RANK.get(finding.confidence, 0) > _CONFIDENCE_RANK["medium"]:
@@ -2587,7 +3138,14 @@ def _calibrate_finding(finding: Finding) -> Finding:
         finding.score = min(max(float(finding.score), 0.0), 100.0)
 
     method = (finding.method or "").upper()
-    if method in {"GET", "HEAD"}:
+    if details.get("evidence_kind") == "response_data_disclosure":
+        impact_basis = "cross_identity_response_data_disclosure"
+        severity_basis = (
+            "A non-owner POST response contained explicitly protected values matching the owner's pre-action "
+            "resource snapshot. The tool did not determine the data's sensitivity, affected population, or "
+            "business impact, and did not replay the POST."
+        )
+    elif method in {"GET", "HEAD"}:
         impact_basis = "cross_identity_read"
         severity_basis = (
             "A non-owner identity received data attributed to another identity's resource. The tool verified the "
@@ -2646,6 +3204,9 @@ _REPORT_CSS = """
 
 
 def render_html(report: dict[str, Any]) -> str:
+    # Public library callers may render raw dictionaries without passing through the CLI.
+    report = redact(report)
+
     def esc(s: Any) -> str:
         return (str(s).replace("&", "&amp;").replace("<", "&lt;")
                 .replace(">", "&gt;").replace('"', "&quot;").replace("'", "&#x27;"))
@@ -2667,9 +3228,11 @@ def render_html(report: dict[str, Any]) -> str:
         detail_bits = " &middot; ".join(f"{esc(k)}: {esc(v)}" for k, v in details.items()
                                        if k not in ("class", "calibration"))
         evidence_html = "".join(f"<li>{esc(e)}</li>" for e in f["evidence"])
-        evidence_digest = (f.get("evidence_integrity") or {}).get("digest", "")
-        evidence_digest_html = (f'<p class="meta">Evidence SHA-256: {esc(evidence_digest)}</p>'
-                                if evidence_digest else "")
+        finding_integrity_digest = (f.get("evidence_integrity") or {}).get("digest", "")
+        finding_integrity_html = (
+            f'<p class="meta">Finding integrity SHA-256: {esc(finding_integrity_digest)}</p>'
+            if finding_integrity_digest else ""
+        )
         assessment = details.get("calibration") or {}
         assessment_html = ""
         if assessment:
@@ -2685,7 +3248,7 @@ def render_html(report: dict[str, Any]) -> str:
              &middot; evidence score: {esc(f['score'])}/100 (not CVSS)</p>
           {f'<p class="meta">{detail_bits}</p>' if detail_bits else ''}
           {assessment_html}
-          {evidence_digest_html}
+          {finding_integrity_html}
           <ul>{evidence_html}</ul>
           <p class="rec"><strong>Recommended verification:</strong> {esc(f['recommendation'])}</p>
         </section>""")
@@ -2694,6 +3257,51 @@ def render_html(report: dict[str, Any]) -> str:
     conf = report.get("confidence_summary", {})
     empty = "<p>No confirmed findings, undetermined results or incomplete checks.</p>"
     findings_html = "\n".join(rows) if rows else empty
+    workflow = report.get("workflow_intelligence")
+    workflow_html = ""
+    if isinstance(workflow, dict):
+        workflow_summary = workflow.get("summary") if isinstance(workflow.get("summary"), dict) else {}
+        workflow_items = workflow.get("findings") if isinstance(workflow.get("findings"), list) else []
+        workflow_rows = []
+        workflow_colors = {"confirmed": "#b91c1c", "suspected": "#a16207", "review": "#475569",
+                           "inconclusive": "#475569"}
+        for item in workflow_items:
+            if not isinstance(item, dict):
+                continue
+            item_status = str(item.get("status", "review"))
+            workflow_rows.append(
+                '<section class="finding">'
+                f'<h3><span class="badge" style="background:{workflow_colors.get(item_status, "#475569")}">'
+                f'{esc(item_status.upper())}</span>{esc(item.get("code", "workflow-result"))}</h3>'
+                f'<p>{esc(item.get("message", "Workflow observation requires review."))}</p>'
+                f'<p class="meta">Severity: {esc(item.get("severity", "info"))} '
+                f'&middot; Observation: {esc(item.get("observation", "not recorded"))}</p>'
+                f'<p class="rec"><strong>Recommended verification:</strong> '
+                f'{esc(item.get("recommendation", "Review the workflow policy and observation."))}</p>'
+                '</section>'
+            )
+        if workflow_rows or workflow_summary:
+            idempotency_summary = workflow_summary.get("idempotency", {})
+            idempotency_html = ""
+            if isinstance(idempotency_summary, dict) and idempotency_summary.get("configured_operations"):
+                idempotency_html = (
+                    f'<p class="meta-top">Idempotency replays: '
+                    f'{esc(idempotency_summary.get("verified_replays", 0))} with no observed change / '
+                    f'{esc(idempotency_summary.get("replays", 0))} observed; '
+                    f'violations: {esc(idempotency_summary.get("violations", 0))}; '
+                    f'inconclusive: {esc(idempotency_summary.get("inconclusive_replays", 0))}; '
+                    f'missing keys: {esc(idempotency_summary.get("missing_keys", 0))}; '
+                    f'operations without replay: {esc(idempotency_summary.get("operations_without_replays", 0))}</p>'
+                )
+            workflow_html = (
+                '<h2>Workflow analysis</h2>'
+                f'<p class="meta-top">Confirmed violations: {esc(workflow_summary.get("confirmed_violations", 0))}'
+                f' &middot; Suspected changes: {esc(workflow_summary.get("suspected_state_changes", 0))}'
+                f' &middot; Inconclusive: {esc(workflow_summary.get("inconclusive", 0))}'
+                f' &middot; Unexpected denials: {esc(workflow_summary.get("unexpected_denials", 0))}</p>'
+                + idempotency_html
+                + ("\n".join(workflow_rows) if workflow_rows else "<p>No workflow findings.</p>")
+            )
     totals = report.get("recheck", {}).get("totals", {})
     second_pass = ""
     report_digest = (report.get("integrity") or {}).get("digest", "")
@@ -2725,6 +3333,7 @@ def render_html(report: dict[str, Any]) -> str:
   {integrity_html}
   {second_pass}
   {findings_html}
+  {workflow_html}
   <p class="disclaimer">{esc(report['disclaimer'])}</p>
 </body></html>"""
 
@@ -2737,7 +3346,8 @@ def _md(value: Any) -> str:
 
 
 def render_markdown(report: dict[str, Any]) -> str:
-    """Create a copy-ready report while escaping values returned by the API under test."""
+    """Create a copy-ready, redacted report while escaping untrusted API values."""
+    report = redact(report)
     summary, coverage = report["summary"], report["coverage"]
     sev = report.get("severity_summary", {})
     conf = report.get("confidence_summary", {})
@@ -2789,7 +3399,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             ])
             evidence_integrity = finding.get("evidence_integrity") or {}
             if evidence_integrity.get("digest"):
-                lines.append(f"- **Evidence SHA-256:** `{_md(evidence_integrity['digest'])}`")
+                lines.append(f"- **Finding integrity SHA-256:** `{_md(evidence_integrity['digest'])}`")
             details = finding.get("details") or {}
             for key in ("owner_identity", "accessing_identity", "resource_id", "http_status", "response_bytes"):
                 if details.get(key) is not None:
@@ -2804,20 +3414,56 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.extend(["", "**Evidence**", ""])
             lines.extend(f"- {_md(item)}" for item in finding.get("evidence", []))
             lines.extend(["", f"**Recommended verification:** {_md(finding.get('recommendation', 'Review manually.'))}", ""])
+    workflow = report.get("workflow_intelligence")
+    if isinstance(workflow, dict):
+        workflow_summary = workflow.get("summary") if isinstance(workflow.get("summary"), dict) else {}
+        workflow_items = workflow.get("findings") if isinstance(workflow.get("findings"), list) else []
+        lines.extend([
+            "## Workflow analysis", "",
+            f"- Confirmed violations: **{_md(workflow_summary.get('confirmed_violations', 0))}**",
+            f"- Suspected state changes: **{_md(workflow_summary.get('suspected_state_changes', 0))}**",
+            f"- Inconclusive observations: **{_md(workflow_summary.get('inconclusive', 0))}**",
+            f"- Unexpected denials: **{_md(workflow_summary.get('unexpected_denials', 0))}**", "",
+        ])
+        idempotency_summary = workflow_summary.get("idempotency", {})
+        if isinstance(idempotency_summary, dict) and idempotency_summary.get("configured_operations"):
+            lines.extend([
+                "### Idempotency replay analysis", "",
+                f"- Configured operations: **{_md(idempotency_summary.get('configured_operations', 0))}**",
+                f"- Replays observed: **{_md(idempotency_summary.get('replays', 0))}**",
+                f"- Replays with no observed change: **{_md(idempotency_summary.get('verified_replays', 0))}**",
+                f"- Confirmed replay violations: **{_md(idempotency_summary.get('violations', 0))}**",
+                f"- Inconclusive replays: **{_md(idempotency_summary.get('inconclusive_replays', 0))}**",
+                f"- Missing keys: **{_md(idempotency_summary.get('missing_keys', 0))}**",
+                f"- Operations without a replay: **{_md(idempotency_summary.get('operations_without_replays', 0))}**", "",
+            ])
+        for item in workflow_items:
+            if not isinstance(item, dict):
+                continue
+            lines.extend([
+                f"### {_md(item.get('code', 'workflow-result'))}", "",
+                f"- **Status:** {_md(item.get('status', 'review'))}",
+                f"- **Severity:** {_md(item.get('severity', 'info'))}",
+                f"- **Observation:** {_md(item.get('observation', 'not recorded'))}",
+                _md(item.get('message', 'Workflow observation requires review.')), "",
+                f"**Recommended verification:** {_md(item.get('recommendation', 'Review the workflow policy and observation.'))}", "",
+            ])
     lines.extend(["## Limitations", "",
                   _md(report.get("disclaimer", "A scan result requires human validation.")), "",
                   "The score is not a CVSS vector or a measure of business impact. Critical severity is not assigned automatically; it requires validated impact context.", ""])
     return "\n".join(lines)
 
 def render_sarif(report: dict[str, Any], artifact_uri: str) -> dict[str, Any]:
-    """SARIF 2.1.0 with confirmed findings only; review-only results remain in JSON/HTML/Markdown."""
+    """SARIF 2.1.0 with confirmed findings only and redaction at the library boundary."""
+    report = redact(report)
+    artifact_uri = redact_text(str(artifact_uri))
     results = []
     for f in report["findings"]:
         if f["category"] != "confirmed":
             continue
         details = f.get("details") or {}
         assessment = details.get("calibration") or {}
-        results.append({
+        sarif_result = {
             "ruleId": f["check"],
             "level": "error" if f["severity"] in ("critical", "high") else "warning",
             "message": {"text": f"{f['check']} ({f['severity']} severity, {f['confidence']} confidence): "
@@ -2834,16 +3480,62 @@ def render_sarif(report: dict[str, Any], artifact_uri: str) -> dict[str, Any]:
                 "severity_assessment": assessment,
                 **{k: v for k, v in details.items() if k != "calibration"},
             },
-        })
+        }
+        # Only propagate a fingerprint when it validates against the redacted finding.
+        # A tampered or stale digest must never be presented as trustworthy SARIF provenance.
+        finding_integrity = f.get("evidence_integrity")
+        finding_payload = dict(f)
+        finding_payload.pop("evidence_integrity", None)
+        if _verify_integrity_block(finding_payload, finding_integrity,
+                                   "finding-without-evidence_integrity"):
+            sarif_result["partialFingerprints"] = {
+                "apiSentinelFindingIntegrity": finding_integrity["digest"]
+            }
+        results.append(sarif_result)
+    workflow = report.get("workflow_intelligence")
+    if isinstance(workflow, dict):
+        workflow_items = workflow.get("findings") if isinstance(workflow.get("findings"), list) else []
+        for item in workflow_items:
+            if not isinstance(item, dict) or item.get("status") != "confirmed":
+                continue
+            code = item.get("code") if isinstance(item.get("code"), str) else "workflow-policy-violation"
+            severity = item.get("severity") if item.get("severity") in ("high", "critical", "medium", "low") else "high"
+            results.append({
+                "ruleId": code,
+                "level": "error" if severity in ("critical", "high") else "warning",
+                "message": {"text": str(item.get("message", "Confirmed workflow policy violation."))},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}],
+                "properties": {
+                    "category": "confirmed",
+                    "workflow_finding": True,
+                    "severity": severity,
+                    "observation": item.get("observation"),
+                    "recommendation": str(item.get("recommendation", "Review the workflow policy.")),
+                },
+            })
     rule_ids = sorted({r["ruleId"] for r in results})
+    run = {
+        "tool": {"driver": {"name": "api-sentinel", "version": report["version"],
+                            "rules": [{"id": rid} for rid in rule_ids]}},
+        "results": results,
+    }
+    # Bind the SARIF run to its source JSON report only when its report digest validates.
+    report_integrity = report.get("integrity")
+    report_payload = dict(report)
+    report_payload.pop("integrity", None)
+    if _verify_integrity_block(report_payload, report_integrity, "report-without-integrity"):
+        run["properties"] = {
+            "apiSentinelReportIntegrity": {
+                "algorithm": report_integrity["algorithm"],
+                "canonicalization": report_integrity["canonicalization"],
+                "scope": report_integrity["scope"],
+                "digest": report_integrity["digest"],
+            }
+        }
     return {
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
         "version": "2.1.0",
-        "runs": [{
-            "tool": {"driver": {"name": "api-sentinel", "version": report["version"],
-                                "rules": [{"id": rid} for rid in rule_ids]}},
-            "results": results,
-        }],
+        "runs": [run],
     }
 
 
@@ -2974,8 +3666,8 @@ def _item_id(item: Any) -> str | None:
     if not isinstance(item, dict):
         return None
     for key in _active_id_keys:
-        value = item.get(key)
-        if value is not None and not isinstance(value, (dict, list, bool)):
+        value = _identifier_value(item, key)
+        if value is not None:
             return str(value)
     return None
 
@@ -3381,6 +4073,8 @@ _REPORT_CANONICALIZATION = "json-sort-keys-utf8-v1"
 _REPORT_INTEGRITY_ALGORITHM = "sha256"
 _REPORT_INTEGRITY_SECURITY_NOTE = "Unkeyed SHA-256 integrity check; not a digital signature or proof of origin."
 _MAX_REPORT_FILE_BYTES = 32 * 1024 * 1024
+_MAX_REPORT_JSON_DEPTH = 64
+_MAX_REPORT_JSON_NODES = 1_000_000
 _REPORT_CATEGORIES = ("confirmed", "undetermined", "incomplete", "residue", "info")
 
 
@@ -3427,10 +4121,12 @@ def seal_report(report: dict[str, Any]) -> dict[str, Any]:
 
 
 def _report_category(item: dict[str, Any]) -> str:
-    if item.get("check") in BOLA_CHECKS:
-        return "confirmed"
+    check = item.get("check")
     status = item.get("status")
-    if status == "needs_input":
+    if check in BOLA_CHECKS and status == "confirmed":
+        return "confirmed"
+    if status == "needs_input" or (check in BOLA_CHECKS and status in (
+            "needs_manual_confirmation", "not_reproduced", "not_rechecked", "second_pass_only")):
         return "undetermined"
     if status in ("setup_failed", "skipped"):
         return "incomplete"
@@ -3450,7 +4146,42 @@ def _verify_integrity_block(payload: dict[str, Any], block: Any, expected_scope:
             or not isinstance(block.get("digest"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", block["digest"])):
         return False
-    return hmac.compare_digest(_sha256_json(payload), block["digest"])
+    try:
+        digest = _sha256_json(payload)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return False
+    return hmac.compare_digest(digest, block["digest"])
+
+
+def _report_json_tree_error(value: Any) -> str | None:
+    """Reject non-JSON values, non-finite numbers and pathological trees before hashing."""
+    stack = [(iter((value,)), 0)]
+    visited = 0
+    while stack:
+        iterator, depth = stack[-1]
+        try:
+            item = next(iterator)
+        except StopIteration:
+            stack.pop()
+            continue
+        visited += 1
+        if visited > _MAX_REPORT_JSON_NODES:
+            return f"report JSON tree exceeds the {_MAX_REPORT_JSON_NODES}-value limit"
+        if depth > _MAX_REPORT_JSON_DEPTH:
+            return f"report JSON tree exceeds the {_MAX_REPORT_JSON_DEPTH}-level nesting limit"
+        item_type = type(item)
+        if item_type is dict:
+            if any(type(key) is not str for key in item):
+                return "report JSON object keys must be strings"
+            stack.append((iter(item.values()), depth + 1))
+        elif item_type is list:
+            stack.append((iter(item), depth + 1))
+        elif item_type is float:
+            if not math.isfinite(item):
+                return "report JSON contains a non-finite numeric value"
+        elif item_type not in (str, int, bool, type(None)):
+            return "report contains a value that is not representable as JSON"
+    return None
 
 
 def validate_report_data(report: Any) -> dict[str, Any]:
@@ -3459,6 +4190,9 @@ def validate_report_data(report: Any) -> dict[str, Any]:
     warnings: list[str] = []
     if not isinstance(report, dict):
         return {"valid": False, "errors": ["report root must be a JSON object"], "warnings": []}
+    tree_error = _report_json_tree_error(report)
+    if tree_error:
+        return {"valid": False, "errors": [tree_error], "warnings": []}
     if report.get("tool") != "api-sentinel":
         errors.append("tool must be 'api-sentinel'")
     schema = report.get("schema_version")
@@ -3566,6 +4300,39 @@ def validate_report_data(report: Any) -> dict[str, Any]:
             severity[finding["severity"]] += 1
             confidence[finding["confidence"]] += 1
 
+        if schema == _REPORT_SCHEMA_VERSION and finding.get("check") in BOLA_CHECKS \
+                and finding.get("status") == "confirmed":
+            details = finding.get("details")
+            calibration = details.get("calibration") if isinstance(details, dict) else None
+            recheck_value = details.get("recheck") if isinstance(details, dict) else None
+            if not isinstance(calibration, dict) or calibration.get("model") != _CALIBRATION_VERSION:
+                errors.append(f"{prefix}.details.calibration is missing or unsupported")
+            else:
+                expected_recheck = recheck_value or "not_recorded"
+                if recheck_value is not None and (not isinstance(recheck_value, str)
+                                                  or recheck_value not in _RECHECK_OUTCOMES):
+                    errors.append(f"{prefix}.details.recheck is invalid for a confirmed finding")
+                if calibration.get("recheck") != expected_recheck:
+                    errors.append(f"{prefix}.details.calibration.recheck does not match the finding recheck")
+                if calibration.get("impact_assessed") is not False:
+                    errors.append(f"{prefix}.details.calibration.impact_assessed must be false")
+                if calibration.get("critical_not_inferred") is not True:
+                    errors.append(f"{prefix}.details.calibration.critical_not_inferred must be true")
+                expected_basis = (
+                    "the same owner/accessor/resource result reproduced on the second pass"
+                    if recheck_value == "reproduced" else
+                    "no second-pass reproduction is recorded; confidence is capped at medium"
+                )
+                if calibration.get("confidence_basis") != expected_basis:
+                    errors.append(f"{prefix}.details.calibration.confidence_basis is inconsistent")
+                if finding.get("severity") == "critical":
+                    errors.append(f"{prefix}.severity cannot be critical under the automatic calibration policy")
+                if recheck_value != "reproduced" and finding.get("confidence") == "high":
+                    errors.append(f"{prefix}.confidence cannot be high without a reproduced second pass")
+                if finding.get("confidence") != "high" and isinstance(finding.get("score"), (int, float)) \
+                        and not isinstance(finding.get("score"), bool) and finding["score"] > 70:
+                    errors.append(f"{prefix}.score cannot exceed 70 when confidence is not high")
+
         if schema in (4, _REPORT_SCHEMA_VERSION):
             metadata = finding.get("evidence_integrity")
             payload = dict(finding)
@@ -3648,6 +4415,53 @@ def load_report_file(path: str) -> dict[str, Any]:
     return report
 
 
+def _run_central_receipt_verification(args: argparse.Namespace) -> int:
+    if not args.verify_central_receipt or not args.central_receipt:
+        raise ConfigError("--verify-central-receipt REPORT and --central-receipt FILE must be supplied together")
+    try:
+        report = load_report_file(args.verify_central_receipt)
+        receipt = load_report_file(args.central_receipt)
+        receipt_key = _load_central_receipt_hmac_key(args.central_receipt_hmac_env)
+        result = verify_central_integrity_receipt(
+            report, receipt, hmac_key=receipt_key,
+            expected_key_id=args.central_receipt_expected_key_id,
+        )
+    except (OSError, ValueError, ConfigError) as exc:
+        raise ConfigError(f"Central receipt verification error: {exc}") from None
+    receipt_status = result.get("status", "unknown")
+    status_marker = "[+]" if receipt_status == "pass" else "[!]"
+    print(f"{status_marker} Detached central receipt: {receipt_status}")
+    print("[+] Checks: "
+          f"report_digest={result.get('report_digest_status', 'unknown')}; "
+          f"finding_chain={result.get('finding_chain_status', 'unknown')}; "
+          f"finding_count={result.get('finding_count_status', 'unknown')}; "
+          f"authentication={result.get('authentication_status', 'not_available')}")
+    for code in result.get("issue_codes", []):
+        print(f"[!] {code}")
+    if result.get("authentication_status") == "pass":
+        print("[i] Receipt HMAC verified. This proves possession of the configured shared key, not personal identity or non-repudiation.")
+    elif result.get("authentication_status") in {"failed", "required", "invalid_key", "invalid"}:
+        print("[!] Receipt authentication was not verified; report integrity checks were not accepted.")
+    else:
+        print("[i] A legacy or unkeyed receipt is only a detached integrity anchor, not a digital signature or proof of authorship.")
+    return EXIT_OK if result.get("status") == "pass" else EXIT_UNDETERMINED
+
+
+def _load_central_receipt_hmac_key(environment_name: str | None) -> bytes | None:
+    """Load a receipt HMAC key from an environment variable without displaying it."""
+    if environment_name is None:
+        return None
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", environment_name):
+        raise ConfigError("--central-receipt-hmac-env must be a valid environment-variable name")
+    value = os.environ.get(environment_name)
+    if value is None:
+        raise ConfigError(f"environment variable {environment_name} is not set")
+    key = value.encode("utf-8")
+    if len(key) < 32:
+        raise ConfigError("central receipt HMAC key must contain at least 32 UTF-8 bytes")
+    return key
+
+
 def _finding_identity(finding: dict[str, Any]) -> str:
     details = finding.get("details") or {}
     identity = {
@@ -3666,34 +4480,102 @@ def _finding_state(finding: dict[str, Any]) -> str:
     return _canonical_json_bytes(state).decode("utf-8")
 
 
+def _comparison_report_digest(report: dict[str, Any]) -> str:
+    """Fingerprint a report independent of finding-list order, matching comparison semantics."""
+    payload = copy.deepcopy(report)
+    payload.pop("integrity", None)  # Semantic binding, not the report's integrity seal.
+    payload.pop("generated_at", None)  # Wall-clock creation time does not affect comparison or CI outcome.
+    payload["findings"] = sorted(payload["findings"], key=_canonical_json_bytes)
+    return _sha256_json(payload)
+
+
 def compare_reports(current: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:
-    """Compare validated report findings by owner/accessor/resource and endpoint identity."""
+    """Compare integrity-validated reports for the same target and identify regressions."""
+    for label, report in (("current", current), ("baseline", baseline)):
+        validation = validate_report_data(report)
+        if not validation["valid"]:
+            detail = "; ".join(validation["errors"][:3])
+            raise ConfigError(f"cannot compare invalid {label} report: {detail}")
+    if current.get("target") != baseline.get("target"):
+        raise ConfigError("cannot compare reports for different targets; validate reports from the same API target")
+
     current_groups: dict[str, list[dict[str, Any]]] = {}
     baseline_groups: dict[str, list[dict[str, Any]]] = {}
     for item in current["findings"]:
         current_groups.setdefault(_finding_identity(item), []).append(item)
     for item in baseline["findings"]:
         baseline_groups.setdefault(_finding_identity(item), []).append(item)
-    result = {"new": [], "resolved": [], "changed": [], "unchanged": 0}
+    current_coverage = current.get("coverage", {}).get("access_pair_coverage_percent")
+    baseline_coverage = baseline.get("coverage", {}).get("access_pair_coverage_percent")
+    coverage_drop = (round(max(0.0, float(baseline_coverage) - float(current_coverage)), 2)
+                     if baseline_coverage is not None and current_coverage is not None else None)
+    result = {
+        "comparison_version": 2,
+        "target_fingerprint": hashlib.sha256(current["target"].encode("utf-8")).hexdigest(),
+        "current_report_digest": _comparison_report_digest(current),
+        "baseline_report_digest": _comparison_report_digest(baseline),
+        "coverage_change": {
+            "baseline_access_pair_coverage_percent": baseline_coverage,
+            "current_access_pair_coverage_percent": current_coverage,
+            "drop_percentage_points": coverage_drop,
+        },
+        "new": [], "resolved": [], "changed": [], "regressions": [], "unchanged": 0,
+    }
     for key in sorted(set(current_groups) | set(baseline_groups)):
-        now = current_groups.get(key, [])
-        before = baseline_groups.get(key, [])
-        common = min(len(now), len(before))
-        for index in range(common):
-            if _finding_state(now[index]) == _finding_state(before[index]):
-                result["unchanged"] += 1
-            else:
-                result["changed"].append({"check": now[index].get("check"),
-                                          "method": now[index].get("method"),
-                                          "endpoint": now[index].get("endpoint"),
-                                          "current_category": now[index].get("category"),
-                                          "baseline_category": before[index].get("category")})
+        # Findings that share an identity are not necessarily unique. Pair exact states first
+        # so a reordered report cannot turn unchanged duplicates into false regressions.
+        now_by_state: dict[str, list[dict[str, Any]]] = {}
+        before_by_state: dict[str, list[dict[str, Any]]] = {}
+        for item in current_groups.get(key, []):
+            now_by_state.setdefault(_finding_state(item), []).append(item)
+        for item in baseline_groups.get(key, []):
+            before_by_state.setdefault(_finding_state(item), []).append(item)
+
+        for state in sorted(set(now_by_state) & set(before_by_state)):
+            now_matches = now_by_state[state]
+            before_matches = before_by_state[state]
+            common = min(len(now_matches), len(before_matches))
+            result["unchanged"] += common
+            del now_matches[:common]
+            del before_matches[:common]
+
+        # Any unmatched items with the same identity represent state changes. Sorting by
+        # canonical state makes the pairing/output deterministic regardless of report order.
+        remaining_now = [item for state in sorted(now_by_state) for item in now_by_state[state]]
+        remaining_before = [item for state in sorted(before_by_state) for item in before_by_state[state]]
+        changed_count = min(len(remaining_now), len(remaining_before))
+        for now_item, before_item in zip(remaining_now[:changed_count], remaining_before[:changed_count]):
+            changed_item = {
+                "check": now_item.get("check"),
+                "method": now_item.get("method"),
+                "endpoint": now_item.get("endpoint"),
+                "current_category": now_item.get("category"),
+                "baseline_category": before_item.get("category"),
+                "current_severity": now_item.get("severity"),
+                "baseline_severity": before_item.get("severity"),
+                "current_status": now_item.get("status"),
+                "baseline_status": before_item.get("status"),
+            }
+            result["changed"].append(changed_item)
+            newly_confirmed = (now_item.get("category") == "confirmed"
+                               and before_item.get("category") != "confirmed")
+            severity_escalated = (
+                now_item.get("category") == "confirmed"
+                and now_item.get("severity") in _SEVERITY_RANK
+                and before_item.get("severity") in _SEVERITY_RANK
+                and _SEVERITY_RANK[now_item["severity"]] > _SEVERITY_RANK[before_item["severity"]]
+            )
+            if newly_confirmed or severity_escalated:
+                regression = dict(changed_item)
+                regression["reason"] = ("finding_became_confirmed" if newly_confirmed
+                                        else "severity_escalated")
+                result["regressions"].append(regression)
         result["new"].extend({"check": x.get("check"), "method": x.get("method"),
                               "endpoint": x.get("endpoint"), "category": x.get("category")}
-                             for x in now[common:])
+                             for x in remaining_now[changed_count:])
         result["resolved"].extend({"check": x.get("check"), "method": x.get("method"),
                                   "endpoint": x.get("endpoint"), "category": x.get("category")}
-                                 for x in before[common:])
+                                 for x in remaining_before[changed_count:])
     result["summary"] = {"new": len(result["new"]), "resolved": len(result["resolved"]),
                          "changed": len(result["changed"]), "unchanged": result["unchanged"]}
     return result
@@ -3734,12 +4616,39 @@ def _run_report_validation(args: argparse.Namespace) -> int:
         comparison = compare_reports(current, baseline)
         print("[+] Regression comparison: " + ", ".join(
             f"{key}={value}" for key, value in comparison["summary"].items()))
+        print(f"[+] Security regressions: {len(comparison['regressions'])}")
+        for item in comparison["regressions"]:
+            safe = lambda value: re.sub(r"[\x00-\x1f\x7f]", "?", str(value))[:200]
+            print(f"[!] REGRESSION {safe(item['reason'])}: {safe(item['check'])} ({safe(item['method'])})")
         for item in comparison["new"]:
             safe = lambda value: re.sub(r"[\x00-\x1f\x7f]", "?", str(value))[:200]
             # Do not echo endpoints: reports can contain tenant IDs or sensitive query parameters.
             print(f"[!] NEW {safe(item['category'])}: {safe(item['check'])} ({safe(item['method'])})")
-        return EXIT_POLICY if comparison["summary"]["new"] else EXIT_OK
+        return EXIT_POLICY if comparison["summary"]["new"] or comparison["regressions"] else EXIT_OK
     return EXIT_OK
+
+
+def _write_atomic(path: str, text: str) -> None:
+    """Replace one report atomically so an interrupted write cannot leave partial JSON."""
+    destination = Path(path)
+    parent = destination.parent
+    temporary_path = None
+    try:
+        fd, temporary_path = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".tmp", dir=str(parent)
+        )
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, destination)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
 
 
 def _write(path: str, text: str, exclusive: bool, *, already_redacted: bool = False) -> None:
@@ -3772,7 +4681,8 @@ def _emit_reports(args: argparse.Namespace, report: dict[str, Any]) -> None:
         _write(html_path, render_html(report), exclusive, already_redacted=True)
         print(f"[+] HTML report: {html_path}")
     if sarif_path:
-        _write(sarif_path, json.dumps(render_sarif(report, redact_text(args.identities or json_path)), indent=2), exclusive, already_redacted=True)
+        # SARIF locations refer to the generated report artifact, never the secret-bearing identities file.
+        _write(sarif_path, json.dumps(render_sarif(report, redact_text(Path(json_path).name)), indent=2), exclusive, already_redacted=True)
         print(f"[+] SARIF report: {sarif_path}")
     if markdown_path:
         _write(markdown_path, render_markdown(report), exclusive, already_redacted=True)
@@ -3816,6 +4726,18 @@ def _conclude(args: argparse.Namespace, identities: list[Identity], findings: li
     if coverage.get("access_pairs_expected"):
         print(f"    access-pair coverage={coverage['access_pairs_tested']}/{coverage['access_pairs_expected']} "
               f"({coverage.get('access_pair_coverage_percent')}%)  not run={coverage['access_pairs_not_run']}")
+    workflow_result = (extra or {}).get("workflow_intelligence")
+    if isinstance(workflow_result, dict) and isinstance(workflow_result.get("summary"), dict):
+        workflow_summary = workflow_result["summary"]
+        print("    workflow: "
+              f"observations={workflow_summary.get('observations', 0)}  "
+              f"valid={workflow_summary.get('valid_transitions', 0)}  "
+              f"confirmed violations={workflow_summary.get('confirmed_violations', 0)}  "
+              f"suspected={workflow_summary.get('suspected_state_changes', 0)}  "
+              f"inconclusive={workflow_summary.get('inconclusive', 0)}")
+        for item in workflow_result.get("findings", []):
+            print(f"  [WORKFLOW {str(item.get('severity', 'info')).upper()}] "
+                  f"{item.get('code', 'finding')}: {item.get('message', '')}")
     if confirmed:
         print()
         print("\n\n".join(explain_finding(f) for f in confirmed))
@@ -3828,12 +4750,26 @@ def _conclude(args: argparse.Namespace, identities: list[Identity], findings: li
     rank = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
     if any(rank.get(f.severity, 0) >= threshold for f in confirmed):
         return EXIT_POLICY
+    if (isinstance(workflow_result, dict) and
+            workflow_result.get("summary", {}).get("confirmed_violations", 0) and
+            rank.get("high", 0) >= threshold):
+        return EXIT_POLICY
     if incomplete:
         print(f"[x] {len(incomplete)} check(s) did not run to completion; the result is not a clean pass",
               file=sys.stderr)
         return EXIT_INCOMPLETE
     if undetermined:
         print(f"[!] {len(undetermined)} result(s) are undetermined and need human review", file=sys.stderr)
+        return EXIT_UNDETERMINED
+    workflow_review = 0
+    if isinstance(workflow_result, dict) and isinstance(workflow_result.get("summary"), dict):
+        workflow_summary = workflow_result["summary"]
+        workflow_review = sum(
+            value for key in ("suspected_state_changes", "inconclusive", "unexpected_denials")
+            if isinstance((value := workflow_summary.get(key, 0)), int) and not isinstance(value, bool) and value > 0
+        )
+    if workflow_review:
+        print(f"[!] {workflow_review} workflow observation(s) need human review", file=sys.stderr)
         return EXIT_UNDETERMINED
     return EXIT_OK
 
@@ -3843,7 +4779,7 @@ def cli(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="api-sentinel",
         description="API security research toolkit for authorized environments: BOLA regression testing and offline "
-                    "GraphQL, schema, authentication, and authorization intelligence.",
+                    "GraphQL, schema, authentication, authorization, field-authorization, and WebSocket intelligence.",
         epilog="exit codes: 0 clean; 1 confirmed finding at/above --fail-on; 2 configuration problem or refused "
                "operation; 3 incomplete (setup or baseline failed, checks not run); 4 transport failure; "
                "5 internal error; 6 undetermined (results need human review)",
@@ -3865,6 +4801,8 @@ def cli(argv: list[str] | None = None) -> int:
                    help="Loopback-only dashboard port (default: 8765)")
     p.add_argument("--ci-evaluate", metavar="REPORT",
                    help="Evaluate a previously saved JSON report against a CI quality gate (offline)")
+    p.add_argument("--ci-baseline", metavar="REPORT",
+                   help="Optional prior report for historical regression checks inside --ci-evaluate")
     p.add_argument("--ci-policy", metavar="FILE", help="Optional version-1 JSON CI policy for --ci-evaluate")
     p.add_argument("--ci-format", choices=("github", "gitlab", "json"), default="github",
                    help="Artifact format for --ci-output (default: github job summary Markdown)")
@@ -3874,7 +4812,7 @@ def cli(argv: list[str] | None = None) -> int:
     p.add_argument("--performance-output", metavar="FILE",
                    help="Write privacy-preserving runtime and workload metrics as JSON after an active scan")
     p.add_argument("--validate-report", metavar="FILE", help="Validate a saved JSON report offline, including schema consistency and SHA-256 integrity checks")
-    p.add_argument("--compare-report", metavar="BASELINE", help="Compare --validate-report against a prior validated JSON report and show new/resolved/changed findings")
+    p.add_argument("--compare-report", metavar="BASELINE", help="Compare --validate-report against a prior validated JSON report for the same target; fail on new findings or security regressions")
     p.add_argument("--yes-i-am-authorized", action="store_true",
                    help="Required. Attests that you are authorized to test the target. A guard against accidental "
                         "runs, not a security control.")
@@ -3903,6 +4841,8 @@ def cli(argv: list[str] | None = None) -> int:
                    help="Offline GraphQL schema analysis (SDL or introspection JSON); does not contact a server")
     p.add_argument("--graphql-query", metavar="FILE",
                    help="Optional GraphQL operation document to validate against --graphql-schema")
+    p.add_argument("--graphql-baseline", metavar="FILE",
+                   help="Optional prior GraphQL SDL/introspection JSON schema for offline compatibility comparison")
     p.add_argument("--graphql-output", metavar="FILE", help="Optional JSON output for GraphQL Intelligence")
     p.add_argument("--schema-audit", metavar="FILE",
                    help="Offline OpenAPI/Swagger structural and security-posture analysis (JSON only)")
@@ -3915,6 +4855,38 @@ def cli(argv: list[str] | None = None) -> int:
     p.add_argument("--authz-audit", metavar="FILE",
                    help="Offline Authorization Deep Analysis: compare explicit policy with a principal/resource/action matrix JSON")
     p.add_argument("--authz-output", metavar="FILE", help="Optional JSON output for Authorization Deep Analysis")
+    p.add_argument("--authz-baseline", metavar="FILE",
+                   help="Optional previous authorization-matrix JSON policy to compare grants offline")
+    p.add_argument("--field-authz-audit", metavar="FILE",
+                   help="Offline field authorization analysis: compare per-field read/update role policy with recorded observations")
+    p.add_argument("--field-authz-output", metavar="FILE", help="Optional JSON output for Field Authorization Intelligence")
+    p.add_argument("--field-authz-baseline", metavar="FILE",
+                   help="Optional previous field-authorization JSON policy to compare sensitive-field grants offline")
+    p.add_argument("--websocket-audit", metavar="FILE",
+                   help="Offline WebSocket analysis from bounded handshake and event metadata; does not connect to a server")
+    p.add_argument("--websocket-output", metavar="FILE", help="Optional JSON output for WebSocket Intelligence")
+    p.add_argument("--websocket-baseline", metavar="FILE",
+                   help="Optional version-1 JSON policy snapshot for offline WebSocket policy-drift comparison")
+    p.add_argument("--central-audit", metavar="FILE",
+                   help="Run configured offline intelligence engines together and correlate their findings")
+    p.add_argument("--central-output", metavar="FILE", help="Optional JSON output for Central Intelligence")
+    p.add_argument("--central-html-output", metavar="FILE", help="Optional escaped HTML report for Central Intelligence")
+    p.add_argument("--central-sarif-output", metavar="FILE", help="Optional SARIF 2.1.0 review-lead report for Central Intelligence")
+    p.add_argument("--central-receipt-output", metavar="FILE",
+                   help="Write a detached SHA-256 integrity receipt for --central-output; store it separately from the report")
+    p.add_argument("--central-receipt-hmac-env", metavar="ENV",
+                   help="Authenticate receipt v2 with a key read from this environment variable (minimum 32 UTF-8 bytes)")
+    p.add_argument("--verify-central-receipt", metavar="REPORT",
+                   help="Verify a saved Central Intelligence JSON report against a detached receipt (offline)")
+    p.add_argument("--central-receipt", metavar="FILE",
+                   help="Detached receipt file required by --verify-central-receipt")
+    p.add_argument("--central-receipt-expected-key-id", metavar="ID",
+                   help="Require an HMAC receipt to identify this expected key slot during verification")
+    p.add_argument("--workflow-audit", metavar="FILE",
+                   help="Offline workflow policy analysis using recorded before/after state observations")
+    p.add_argument("--workflow-output", metavar="FILE", help="Optional JSON output for Workflow Intelligence")
+    p.add_argument("--workflow-policy", metavar="FILE",
+                   help="Apply a workflow policy to owner-side state changes observed during --stateful; requires roles in identities")
     p.add_argument("--graph", action="store_true",
                    help="With --openapi, infer and print the resource/ownership graph instead of listing operations")
     p.add_argument("--identities", help="JSON file describing 2+ identities (headers, owns, optional params and "
@@ -3970,8 +4942,10 @@ def cli(argv: list[str] | None = None) -> int:
     p.add_argument("--plan-only", action="store_true",
                    help="With --openapi and --base-url: print the plan and write it as JSON. Sends no requests.")
     p.add_argument("--id-field",
-                   help="Name of the response field that carries the resource id, for example book_title. Replaces the "
-                        "default names (id, orderId, order_id, resource_id, uuid) for matching and for discovery.")
+                   help="Response field carrying the resource id. Accepts a field name (book_title), dotted object "
+                        "path (metadata.resource.key), or JSON Pointer (/metadata/resource/key). Replaces the default "
+                        "names (id, orderId, order_id, resource_id, uuid) for matching and discovery; array indexes "
+                        "are not supported.")
     p.add_argument("--no-recheck", action="store_true",
                    help="Skip the second pass that must reproduce each confirmed finding. Without it, one response "
                         "is enough to report a confirmed finding.")
@@ -3991,6 +4965,20 @@ def cli(argv: list[str] | None = None) -> int:
                         "part of --max-requests)")
     p.add_argument("--debug", action="store_true", help="Show tracebacks for errors")
     args = p.parse_args(argv)
+    if args.central_receipt_hmac_env and not (
+            args.central_receipt_output or args.verify_central_receipt):
+        raise ConfigError("--central-receipt-hmac-env requires receipt creation or verification")
+    if args.central_receipt_expected_key_id is not None and not (
+            args.verify_central_receipt and args.central_receipt_hmac_env):
+        raise ConfigError(
+            "--central-receipt-expected-key-id requires --verify-central-receipt and --central-receipt-hmac-env"
+        )
+    if args.central_receipt_expected_key_id is not None and (
+            not args.central_receipt_expected_key_id
+            or len(args.central_receipt_expected_key_id) > 64
+            or any(ord(char) < 32 or ord(char) == 127
+                   for char in args.central_receipt_expected_key_id)):
+        raise ConfigError("--central-receipt-expected-key-id must be a printable value of at most 64 characters")
     global _RUN_PERFORMANCE_CLOCK, _MATRIX_WORK_ESTIMATE
     _RUN_PERFORMANCE_CLOCK = PerformanceClock()
     _MATRIX_WORK_ESTIMATE = {}
@@ -4161,10 +5149,10 @@ def _coverage(identities: list[Identity], findings: list[Finding], trail: list[d
 
 def _run(args: argparse.Namespace) -> int:
     global _MATRIX_WORK_ESTIMATE
-    ci_requested = bool(args.ci_evaluate or args.ci_policy or args.ci_output)
+    ci_requested = bool(args.ci_evaluate or args.ci_baseline or args.ci_policy or args.ci_output)
     if ci_requested:
         if not args.ci_evaluate:
-            raise ConfigError("--ci-policy and --ci-output require --ci-evaluate REPORT")
+            raise ConfigError("--ci-baseline, --ci-policy and --ci-output require --ci-evaluate REPORT")
         incompatible = any((args.plugin_list, args.plugin_run, args.plugin_input, args.plugin_output,
                             args.allow_sandboxed_plugins, args.allow_unsafe_plugins,
                             args.dashboard is not None, args.validate_report, args.compare_report,
@@ -4172,7 +5160,9 @@ def _run(args: argparse.Namespace) -> int:
                             args.test_id, args.collection_url, args.graph, args.plan_only, args.stateful,
                             args.discover, args.authorization_policy, args.actions, args.baseline_ids, args.fuzz,
                             args.allow_destructive, args.identity_check_url, args.identity_check_field,
-                            args.principal_owner_field, args.allow_host, args.output, args.html_output,
+                            args.principal_owner_field, args.allow_host, args.workflow_audit, args.workflow_output,
+                            args.workflow_policy,
+                            args.output, args.html_output,
                             args.sarif_output, args.markdown_output, args.report_dir, args.performance_output,
                             args.method.upper() != "GET"))
         if incompatible:
@@ -4182,8 +5172,9 @@ def _run(args: argparse.Namespace) -> int:
             validation = validate_report_data(report)
             if not validation.get("valid"):
                 raise CIIntegrationError("report validation failed: " + "; ".join(validation.get("errors", [])[:5]))
+            baseline = load_report_file(args.ci_baseline) if args.ci_baseline else None
             policy = load_ci_policy(args.ci_policy)
-            result = evaluate_ci_report(report, policy)
+            result = evaluate_ci_report(report, policy, baseline_report=baseline)
             if args.ci_output:
                 artifact = render_artifact(result, report, args.ci_format)
                 write_ci_artifact(args.ci_output, artifact, append=(args.ci_format == "github"))
@@ -4205,17 +5196,24 @@ def _run(args: argparse.Namespace) -> int:
     if plugin_requested or dashboard_requested:
         # Plugin and dashboard modes stay isolated from network scanning, credentials,
         # other offline analyzers, and the report-validation tool.
-        other_offline = any((args.graphql_schema, args.graphql_query, args.graphql_output,
+        other_offline = any((args.graphql_schema, args.graphql_query, args.graphql_baseline, args.graphql_output,
                              args.schema_audit, args.schema_baseline, args.schema_output,
                              args.auth_audit, args.auth_output, args.authz_audit, args.authz_output,
+                             args.workflow_audit, args.workflow_output,
+                             args.field_authz_audit, args.field_authz_output, args.field_authz_baseline,
+                             args.authz_baseline,
+                             args.websocket_audit, args.websocket_output, args.websocket_baseline,
                              args.validate_report, args.compare_report, args.ci_evaluate, args.ci_policy,
-                             args.ci_output, args.performance_output))
+                             args.ci_output, args.performance_output, args.central_receipt_output,
+                             args.verify_central_receipt, args.central_receipt,
+                             args.central_receipt_hmac_env))
         active_options = any((args.openapi, args.graph, args.base_url, args.plan_only, args.url,
                               args.collection_url, args.identities, args.token_a, args.token_b,
                               args.test_id, args.stateful, args.discover, args.authorization_policy,
                               args.actions, args.baseline_ids, args.fuzz, args.allow_destructive,
                               args.identity_check_url, args.identity_check_field,
                               args.principal_owner_field, args.allow_host,
+                              args.workflow_policy,
                               args.method.upper() != "GET"))
         report_options = any((args.output, args.html_output, args.sarif_output,
                               args.markdown_output, args.report_dir))
@@ -4244,13 +5242,19 @@ def _run(args: argparse.Namespace) -> int:
                                              allow_external=plugin_opt_in)
             except (OSError, PluginError) as exc:
                 raise ConfigError(f"Plugin error: {exc}") from None
+            safe_result = redact(result)
+            serialized_result = json.dumps(safe_result, indent=2, ensure_ascii=False, allow_nan=False)
             if args.plugin_output:
-                _write(args.plugin_output, json.dumps(result, indent=2, ensure_ascii=False), exclusive=False)
+                _write_atomic(args.plugin_output, serialized_result)
                 print(f"[+] Plugin output: {args.plugin_output}")
-            if plugin_opt_in and result["plugin"]["name"] != "report-overview":
+            if plugin_opt_in and safe_result["plugin"]["name"] != "report-overview":
                 print("[+] External plugin completed inside an OS sandbox with bounded time and resources.")
-            print(f"[+] Plugin {result['plugin']['name']} {result['plugin']['version']} completed.")
-            print(json.dumps(result["result"], indent=2, ensure_ascii=False))
+            print(f"[+] Plugin {safe_result['plugin']['name']} {safe_result['plugin']['version']} completed.")
+            display_json = json.dumps(safe_result["result"], indent=2, ensure_ascii=False, allow_nan=False)
+            if isinstance(sys.stdout, _RedactingStream):
+                sys.stdout.write_pre_redacted(display_json + "\n")
+            else:
+                print(display_json)
             return EXIT_OK
         if args.dashboard_port < 1 or args.dashboard_port > 65535:
             raise ConfigError("--dashboard-port must be between 1 and 65535")
@@ -4259,23 +5263,158 @@ def _run(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             raise ConfigError(f"Dashboard error: {type(exc).__name__}: {exc}") from None
         return EXIT_OK
-    if (args.validate_report or args.compare_report) and any((
-            args.graphql_schema, args.graphql_query, args.graphql_output,
+    if args.verify_central_receipt or args.central_receipt:
+        incompatible = any((
+            args.validate_report, args.compare_report, args.central_audit, args.central_output,
+            args.central_html_output, args.central_sarif_output, args.central_receipt_output,
+            args.graphql_schema, args.graphql_query, args.graphql_baseline, args.graphql_output,
             args.schema_audit, args.schema_baseline, args.schema_output,
-            args.auth_audit, args.auth_output, args.authz_audit, args.authz_output)):
+            args.auth_audit, args.auth_output, args.authz_audit, args.authz_output, args.authz_baseline,
+            args.workflow_audit, args.workflow_output, args.workflow_policy,
+            args.field_authz_audit, args.field_authz_output, args.field_authz_baseline,
+            args.websocket_audit, args.websocket_output, args.websocket_baseline,
+            args.output, args.html_output, args.sarif_output, args.markdown_output,
+            args.report_dir, args.performance_output, args.ci_evaluate, args.ci_baseline,
+            args.ci_policy, args.ci_output, args.plugin_list, args.plugin_run, args.plugin_input,
+            args.plugin_output, args.dashboard is not None, args.openapi, args.graph, args.base_url,
+            args.plan_only, args.url, args.collection_url, args.identities, args.token_a, args.token_b,
+            args.stateful, args.discover, args.authorization_policy, args.actions, args.test_id,
+            args.baseline_ids, args.fuzz, args.allow_destructive, args.identity_check_url,
+            args.identity_check_field, args.principal_owner_field, args.allow_host,
+            args.method.upper() != "GET"))
+        if incompatible:
+            raise ConfigError("detached receipt verification is an offline standalone mode and cannot be combined with other options")
+        return _run_central_receipt_verification(args)
+    if (args.validate_report or args.compare_report) and any((
+            args.graphql_schema, args.graphql_query, args.graphql_baseline, args.graphql_output,
+            args.schema_audit, args.schema_baseline, args.schema_output,
+            args.auth_audit, args.auth_output, args.authz_audit, args.authz_output,
+            args.workflow_audit, args.workflow_output, args.workflow_policy,
+            args.field_authz_audit, args.field_authz_output, args.field_authz_baseline,
+            args.authz_baseline,
+            args.websocket_audit, args.websocket_output, args.websocket_baseline,
+            args.central_audit, args.central_output,
+            args.central_html_output, args.central_sarif_output, args.central_receipt_output,
+            args.central_receipt_hmac_env,
+            args.verify_central_receipt, args.central_receipt)):
         raise ConfigError("report validation/comparison cannot be combined with an intelligence analysis mode")
     if args.validate_report or args.compare_report:
         return _run_report_validation(args)
 
     # Offline intelligence modes are deliberately separated from the network scanner.
-    graphql_mode = bool(args.graphql_schema or args.graphql_query or args.graphql_output)
+    central_mode = bool(args.central_audit or args.central_output or args.central_html_output
+                        or args.central_sarif_output or args.central_receipt_output)
+    graphql_mode = bool(args.graphql_schema or args.graphql_query or args.graphql_baseline or args.graphql_output)
     schema_mode = bool(args.schema_audit or args.schema_baseline or args.schema_output)
     auth_mode = bool(args.auth_audit or args.auth_output)
-    authz_mode = bool(args.authz_audit or args.authz_output)
-    selected_modes = [name for name, enabled in (("GraphQL Intelligence", graphql_mode),
+    authz_mode = bool(args.authz_audit or args.authz_output or args.authz_baseline)
+    workflow_mode = bool(args.workflow_audit or args.workflow_output)
+    field_authz_mode = bool(args.field_authz_audit or args.field_authz_output or args.field_authz_baseline)
+    websocket_mode = bool(args.websocket_audit or args.websocket_output or args.websocket_baseline)
+    selected_modes = [name for name, enabled in (("Central Intelligence", central_mode), ("GraphQL Intelligence", graphql_mode),
                      ("API Schema Intelligence", schema_mode), ("Authentication Intelligence", auth_mode),
-                     ("Authorization Deep Analysis", authz_mode)) if enabled]
+                     ("Authorization Deep Analysis", authz_mode),
+                     ("Workflow Intelligence", workflow_mode),
+                     ("Field Authorization Intelligence", field_authz_mode),
+                     ("WebSocket Intelligence", websocket_mode)) if enabled]
     if selected_modes:
+        if central_mode and len(selected_modes) == 1:
+            if not args.central_audit:
+                raise ConfigError("Central Intelligence report outputs require --central-audit")
+            if args.central_receipt_output and not args.central_output:
+                raise ConfigError("--central-receipt-output requires --central-output so the receipt has a saved report to anchor")
+            if (args.central_receipt_output and args.central_output
+                    and Path(args.central_receipt_output).resolve() == Path(args.central_output).resolve()):
+                raise ConfigError("--central-receipt-output and --central-output must use different paths")
+            if (args.openapi or args.graph or args.base_url or args.plan_only or args.url or args.collection_url
+                    or args.identities or args.token_a or args.token_b or args.stateful or args.discover
+                    or args.authorization_policy or args.actions or args.test_id or args.baseline_ids or args.fuzz
+                    or args.allow_destructive or args.identity_check_url or args.identity_check_field
+                    or args.principal_owner_field or args.allow_host or args.workflow_policy
+                    or args.output or args.html_output or args.sarif_output or args.markdown_output
+                    or args.report_dir or args.performance_output):
+                raise ConfigError("Central Intelligence is offline and cannot be combined with target scanning, credentials, or active-scan options")
+            try:
+                result = analyze_central_intelligence(args.central_audit)
+            except (OSError, ValueError) as exc:
+                raise ConfigError(f"Central Intelligence error: {exc}") from None
+            # Redaction changes report payload bytes and may change normalized
+            # findings. Rebuild derived provenance only after redaction, so the
+            # saved JSON and detached receipt describe the exact same safe report.
+            # Never use redaction as an excuse to repair an already-invalid report.
+            try:
+                original_provenance = validate_provenance_integrity(result)
+            except (TypeError, ValueError, RecursionError):
+                original_provenance = None
+            safe_result = redact(result)
+            if isinstance(original_provenance, dict) and original_provenance.get("status") == "pass":
+                try:
+                    refresh_central_provenance_integrity(safe_result)
+                except (TypeError, ValueError, RecursionError):
+                    raise ConfigError("Central report integrity could not be refreshed after redaction") from None
+            if args.central_output:
+                try:
+                    central_json = json.dumps(
+                        safe_result, indent=2, ensure_ascii=False, allow_nan=False
+                    )
+                except (TypeError, ValueError):
+                    raise RuntimeError(
+                        "Central Intelligence produced data that cannot be encoded as strict JSON"
+                    ) from None
+                _write_atomic(args.central_output, central_json)
+                print(f"[+] Central Intelligence JSON report: {args.central_output}")
+            if args.central_receipt_output:
+                try:
+                    receipt_key = _load_central_receipt_hmac_key(args.central_receipt_hmac_env)
+                    receipt = create_central_integrity_receipt(
+                        safe_result, __version__, hmac_key=receipt_key,
+                        key_id=args.central_receipt_hmac_env if receipt_key is not None else None,
+                    )
+                    receipt_json = json.dumps(receipt, indent=2, ensure_ascii=False, allow_nan=False)
+                except (TypeError, ValueError):
+                    raise ConfigError("Central integrity receipt could not be created from a report that passes integrity checks") from None
+                _write_atomic(args.central_receipt_output, receipt_json)
+                print(f"[+] Detached central integrity receipt: {args.central_receipt_output}")
+            if args.central_html_output:
+                try:
+                    central_html = render_central_html(safe_result)
+                except (TypeError, ValueError):
+                    raise RuntimeError("Central Intelligence HTML report could not be rendered safely") from None
+                _write_atomic(args.central_html_output, central_html)
+                print(f"[+] Central Intelligence HTML report: {args.central_html_output}")
+            if args.central_sarif_output:
+                try:
+                    central_sarif = json.dumps(
+                        render_central_sarif(safe_result, __version__),
+                        indent=2, ensure_ascii=False, allow_nan=False
+                    )
+                except (TypeError, ValueError):
+                    raise RuntimeError("Central Intelligence SARIF report could not be encoded safely") from None
+                _write_atomic(args.central_sarif_output, central_sarif)
+                print(f"[+] Central Intelligence SARIF report: {args.central_sarif_output}")
+            summary = safe_result["summary"]
+            print(f"[+] Central Intelligence: engines={summary['engine_count']}; findings={summary['findings']}; "
+                  f"cross-engine correlations={summary['cross_engine_correlations']}")
+            # Recompute the audit immediately before choosing the process exit code;
+            # never trust a potentially stale embedded PASS summary.
+            provenance = validate_provenance_integrity(safe_result)
+            if isinstance(provenance, dict):
+                print("[+] Provenance metadata: "
+                      f"status={provenance.get('status', 'unknown')}; "
+                      f"checked={provenance.get('checked_findings', 0)}; "
+                      f"valid={provenance.get('valid_findings', 0)}; "
+                      f"invalid={provenance.get('invalid_findings', 0)}; "
+                      f"issues={provenance.get('issue_count', 0)}; "
+                      f"report_digest={provenance.get('report_digest_status', 'not_available')}; "
+                      f"finding_chain={provenance.get('finding_chain_status', 'not_available')} "
+                      f"({provenance.get('finding_chain_record_count', 0)} records); "
+                      f"omitted_issue_records={provenance.get('omitted_issue_records', 0)}")
+                if provenance.get("issue_count", 0):
+                    print("[!] Provenance integrity needs review; hashes and chains are unkeyed, not signature or authenticity verification.")
+            provenance_needs_review = (
+                isinstance(provenance, dict) and provenance.get("status") != "pass"
+            )
+            return EXIT_UNDETERMINED if summary["findings"] or provenance_needs_review else EXIT_OK
         if len(selected_modes) != 1:
             raise ConfigError("choose one offline intelligence mode per invocation: " + ", ".join(selected_modes))
         if args.openapi or args.graph or args.base_url or args.plan_only or args.url or args.collection_url:
@@ -4285,8 +5424,110 @@ def _run(args: argparse.Namespace) -> int:
         if (args.identities or args.token_a or args.token_b or args.stateful or args.discover or args.authorization_policy
                 or args.actions or args.test_id or args.baseline_ids or args.fuzz or args.allow_destructive
                 or args.identity_check_url or args.identity_check_field or args.principal_owner_field or args.allow_host
+                or args.workflow_policy
                 or args.method.upper() != "GET"):
             raise ConfigError("offline intelligence modes do not accept credentials or active-scan options")
+        if websocket_mode:
+            if not args.websocket_audit:
+                if args.websocket_baseline:
+                    raise ConfigError("--websocket-baseline requires --websocket-audit")
+                raise ConfigError("--websocket-output requires --websocket-audit")
+            try:
+                result = analyze_websocket(args.websocket_audit, args.websocket_baseline)
+            except (OSError, ValueError, WebSocketAnalysisError) as exc:
+                raise ConfigError(f"WebSocket Intelligence error: {exc}") from None
+            if args.websocket_output:
+                _write(args.websocket_output, json.dumps(result, indent=2, ensure_ascii=False), exclusive=False)
+                print(f"[+] WebSocket report: {args.websocket_output}")
+            summary = result["summary"]
+            print(f"[+] WebSocket Intelligence: handshakes={summary['handshakes']}, "
+                  f"messages={summary['messages']}, findings={summary['findings']}, "
+                  f"authorization mismatches={summary['authorization_policy_mismatches']}, "
+                  f"oversized messages={summary['oversized_messages']}")
+            for item in result["findings"]:
+                print(f"  [{item['severity'].upper()}] {item['code']}: {item['message']}")
+            drift = result.get("policy_drift")
+            if isinstance(drift, dict):
+                drift_summary = drift["summary"]
+                print(f"[+] WebSocket policy drift: changes={drift_summary['changes']}, "
+                      f"breaking={drift_summary['breaking_changes']}, "
+                      f"security regressions={drift_summary['security_regressions']}, "
+                      f"non-breaking={drift_summary['non_breaking_changes']}")
+                for change in drift["changes"]:
+                    print(f"  [{change['impact'].upper()}] {change['change']}: {change['message']}")
+            return EXIT_POLICY if (
+                summary["by_severity"].get("warning", 0) or summary["by_severity"].get("error", 0)
+                or (isinstance(drift, dict) and (
+                    drift["summary"]["breaking_changes"] or drift["summary"]["security_regressions"]
+                ))
+            ) else EXIT_OK
+        if field_authz_mode:
+            if not args.field_authz_audit:
+                raise ConfigError("--field-authz-baseline/--field-authz-output requires --field-authz-audit")
+            try:
+                result = analyze_field_authorization(args.field_authz_audit)
+                if args.field_authz_baseline:
+                    result["policy_drift"] = compare_field_authorization_policy_files(
+                        args.field_authz_audit, args.field_authz_baseline)
+            except (OSError, ValueError) as exc:
+                raise ConfigError(f"Field Authorization Intelligence error: {exc}") from None
+            if args.field_authz_output:
+                _write(args.field_authz_output, json.dumps(result, indent=2, ensure_ascii=False), exclusive=False)
+                print(f"[+] Field authorization report: {args.field_authz_output}")
+            summary = result["summary"]
+            print(f"[+] Field Authorization Intelligence: {summary['observations']}/{summary['expected_checks']} "
+                  f"observations ({summary['coverage_percent']}% coverage); "
+                  f"sensitive fields={summary['sensitive_fields']}, read-only fields={summary['read_only_fields']}, "
+                  f"unexpected allows={summary['unexpected_allows']}, "
+                  f"unexpected denies={summary['unexpected_denies']}, "
+                  f"undetermined={summary['undetermined_observations']}")
+            drift = result.get("policy_drift")
+            if drift:
+                print(f"[+] Field policy drift: changes={drift['summary']['changes']}, "
+                      f"security regressions={drift['summary']['security_regressions']}, "
+                      f"review={drift['summary']['review']}")
+                for item in drift["changes"]:
+                    print(f"  [{item['impact'].upper()}] {item['change']}: {item['message']}")
+            for item in result["findings"]:
+                print(f"  [{item['severity'].upper()}] {item['code']}: {item['message']}")
+            return EXIT_POLICY if (summary["unexpected_allows"] or
+                                   (drift and drift["summary"]["security_regressions"])) else EXIT_OK
+        if workflow_mode:
+            if not args.workflow_audit:
+                raise ConfigError("--workflow-output requires --workflow-audit")
+            try:
+                result = analyze_workflow(args.workflow_audit)
+            except (OSError, ValueError) as exc:
+                raise ConfigError(f"Workflow Intelligence error: {exc}") from None
+            if args.workflow_output:
+                _write(args.workflow_output, json.dumps(result, indent=2, ensure_ascii=False), exclusive=False)
+                print(f"[+] Workflow report: {args.workflow_output}")
+            summary = result["summary"]
+            print(f"[+] Workflow Intelligence: observations={summary['observations']}; "
+                  f"valid={summary['valid_transitions']}, "
+                  f"confirmed violations={summary['confirmed_violations']}, "
+                  f"suspected={summary['suspected_state_changes']}, "
+                  f"inconclusive={summary['inconclusive']}")
+            idempotency_summary = summary.get("idempotency", {})
+            if idempotency_summary.get("configured_operations"):
+                print("[+] Idempotency: "
+                      f"replays={idempotency_summary['replays']}, "
+                      f"verified={idempotency_summary['verified_replays']}, "
+                      f"violations={idempotency_summary['violations']}, "
+                      f"inconclusive={idempotency_summary['inconclusive_replays']}, "
+                      f"missing-keys={idempotency_summary['missing_keys']}, "
+                      f"operations-without-replays={idempotency_summary['operations_without_replays']}")
+            for item in result["findings"]:
+                print(f"  [{item['severity'].upper()}] {item['code']}: {item['message']}")
+            if summary["confirmed_violations"]:
+                return EXIT_POLICY
+            if (summary["suspected_state_changes"] or summary["inconclusive"]
+                    or summary["unexpected_denials"]
+                    or idempotency_summary.get("missing_keys", 0)
+                    or idempotency_summary.get("inconclusive_replays", 0)
+                    or idempotency_summary.get("operations_without_replays", 0)):
+                return EXIT_UNDETERMINED
+            return EXIT_OK
         if auth_mode:
             if not args.auth_audit:
                 raise ConfigError("--auth-output requires --auth-audit")
@@ -4307,9 +5548,12 @@ def _run(args: argparse.Namespace) -> int:
             return EXIT_CONFIG if summary.get("by_severity", {}).get("error", 0) else EXIT_OK
         if authz_mode:
             if not args.authz_audit:
-                raise ConfigError("--authz-output requires --authz-audit")
+                raise ConfigError("--authz-baseline/--authz-output requires --authz-audit")
             try:
                 result = analyze_authorization_matrix(args.authz_audit)
+                if args.authz_baseline:
+                    result["policy_drift"] = compare_authorization_policy_files(
+                        args.authz_audit, args.authz_baseline)
             except (OSError, ValueError) as exc:
                 raise ConfigError(f"Authorization Deep Analysis error: {exc}") from None
             if args.authz_output:
@@ -4321,14 +5565,22 @@ def _run(args: argparse.Namespace) -> int:
                   f"unexpected allows={summary['unexpected_allows']}, "
                   f"unexpected denies={summary['unexpected_denies']}, "
                   f"undetermined={summary['undetermined_observations']}")
+            drift = result.get("policy_drift")
+            if drift:
+                print(f"[+] Authorization policy drift: changes={drift['summary']['changes']}, "
+                      f"security regressions={drift['summary']['security_regressions']}, "
+                      f"review={drift['summary']['review']}")
+                for item in drift["changes"]:
+                    print(f"  [{item['impact'].upper()}] {item['change']}: {item['message']}")
             for item in result["findings"]:
                 print(f"  [{item['severity'].upper()}] {item['code']}: {item['message']}")
-            return EXIT_POLICY if summary["unexpected_allows"] else EXIT_OK
+            return EXIT_POLICY if (summary["unexpected_allows"] or
+                                   (drift and drift["summary"]["security_regressions"])) else EXIT_OK
         if graphql_mode:
             if not args.graphql_schema:
-                raise ConfigError("--graphql-query and --graphql-output require --graphql-schema")
+                raise ConfigError("--graphql-query, --graphql-baseline and --graphql-output require --graphql-schema")
             try:
-                result = analyze_graphql(args.graphql_schema, args.graphql_query)
+                result = analyze_graphql(args.graphql_schema, args.graphql_query, args.graphql_baseline)
             except (OSError, ValueError) as exc:
                 raise ConfigError(f"GraphQL analysis error: {exc}") from None
             destination = args.graphql_output
@@ -4336,11 +5588,20 @@ def _run(args: argparse.Namespace) -> int:
                 _write(destination, json.dumps(result, indent=2, ensure_ascii=False), exclusive=False)
                 print(f"[+] GraphQL report: {destination}")
             summary = result["finding_summary"]
+            compatibility = result.get("compatibility")
+            if isinstance(compatibility, dict):
+                print(f"[+] GraphQL compatibility: changes={len(compatibility['changes'])}, "
+                      f"breaking={compatibility['breaking']}, review={compatibility['review']}, "
+                      f"non-breaking={compatibility['non_breaking']}")
+                for change in compatibility["changes"]:
+                    print(f"  [{change['impact'].upper()}] {change['change']}: {change['message']}")
             print(f"[+] GraphQL Intelligence ({result['schema_format']}): {result['schema_summary']['types']} type(s); "
                   f"{len(result['operations'])} operation(s); errors={summary['error']}, "
                   f"warnings={summary['warning']}, info={summary['info']}")
             for item in result["findings"]:
                 print(f"  [{item['severity'].upper()}] {item['code']}: {item['message']}")
+            if isinstance(compatibility, dict) and compatibility["breaking"]:
+                return EXIT_POLICY
             return EXIT_CONFIG if summary["error"] else EXIT_OK
         if not args.schema_audit:
             raise ConfigError("--schema-baseline and --schema-output require --schema-audit")
@@ -4359,11 +5620,12 @@ def _run(args: argparse.Namespace) -> int:
             print(f"  [{item['severity'].upper()}] {item['code']}: {item['message']}")
         compatibility = result.get("compatibility", {})
         if compatibility:
-            print(f"[+] Compatibility: breaking={compatibility['breaking']}, review={compatibility['review']}, "
-                  f"non-breaking={compatibility['non_breaking']}")
+            print(f"[+] Compatibility: breaking={compatibility['breaking']}, "
+                  f"security regressions={compatibility.get('security_regressions', 0)}, "
+                  f"review={compatibility['review']}, non-breaking={compatibility['non_breaking']}")
             for change in compatibility["changes"]:
                 print(f"  [{change['impact'].upper()}] {change['change']}: {change['message']}")
-            if compatibility["breaking"]:
+            if compatibility["breaking"] or compatibility.get("security_regressions", 0):
                 return EXIT_POLICY
         return EXIT_CONFIG if summary["error"] else EXIT_OK
     if not 1 <= args.discovery_max_pages <= MAX_DISCOVERY_PAGES_LIMIT:
@@ -4386,6 +5648,11 @@ def _run(args: argparse.Namespace) -> int:
     if args.plan_only and (args.report_dir or args.html_output or args.sarif_output or args.markdown_output):
         raise ConfigError("--plan-only writes a JSON plan only; omit --report-dir and report-format output flags")
 
+    if args.workflow_policy and not args.stateful:
+        raise ConfigError("--workflow-policy requires --stateful and --allow-destructive")
+    if args.workflow_policy and (args.workflow_audit or args.workflow_output):
+        raise ConfigError("--workflow-policy live analysis cannot be combined with --workflow-audit or --workflow-output")
+
     if args.openapi:
         try:
             doc = load_openapi(args.openapi)
@@ -4406,11 +5673,19 @@ def _run(args: argparse.Namespace) -> int:
             for x in paths:
                 print(f"  {x['method']:6} {x['path']}  {x['operation_id']}")
         return EXIT_OK
+
     if args.base_url or args.plan_only:
         raise ConfigError("--base-url and --plan-only need --openapi")
 
     if not args.url:
         raise ConfigError("--url is required unless --openapi is used")
+    workflow_policy: dict[str, Any] | None = None
+    if args.workflow_policy:
+        try:
+            workflow_policy = validate_live_workflow_policy(
+                load_workflow_document(args.workflow_policy))
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"Live Workflow Intelligence policy error: {exc}") from None
     if args.method.upper() != "GET":
         raise ConfigError(f"--method {args.method.upper()} is not supported: baseline, fuzz and authorization checks "
                           "are read-only. Write verbs are tested only by --stateful, which needs --allow-destructive.")
@@ -4456,6 +5731,11 @@ def _run(args: argparse.Namespace) -> int:
         raise ConfigError("baseline, fuzz and two-identity checks support --url with {id} only; parent placeholders "
                           "are supported by the identities matrix and stateful checks")
     identities = load_identities(args.identities) if args.identities else []
+    if workflow_policy is not None:
+        missing_roles = [identity.name for identity in identities[1:] if not identity.roles]
+        if missing_roles:
+            raise ConfigError("--workflow-policy needs at least one declared role for every non-owner identity; "
+                              "missing roles for: " + ", ".join(missing_roles))
     _MATRIX_WORK_ESTIMATE = estimate_matrix_work(identities)
     if not args.discover:
         try:
@@ -4511,6 +5791,7 @@ def _run(args: argparse.Namespace) -> int:
         print("[!] Identity independence is unverified: distinct credential strings do not prove distinct accounts. "
               "Configure --identity-check-url and --identity-check-field for a preflight check.", file=sys.stderr)
     runs: list[dict[str, Any]] = []  # one recheck summary per matrix pass
+    workflow_observations: list[dict[str, Any]] = []
     recheck = _recheck_enabled(args)
     base = None
     if values:
@@ -4579,7 +5860,10 @@ def _run(args: argparse.Namespace) -> int:
         slog: list[dict[str, Any]] = []
         stateful = run_stateful_flow(args.collection_url, args.url, identities, create_body, args.timeout,
                                      allow_destructive=True, owner_fields=owner_fields, log=slog, recheck=recheck,
-                                     actions=actions)
+                                     actions=actions,
+                                     workflow_state_field=(workflow_policy or {}).get("state_field"),
+                                     workflow_observations=(workflow_observations
+                                                            if workflow_policy is not None else None))
         findings.extend(stateful)
         trail.extend(slog)
         runs.append(_stateful_recheck_run(stateful, recheck))
@@ -4593,6 +5877,26 @@ def _run(args: argparse.Namespace) -> int:
         extra["authorization_policy"] = policy.summary()
     if disc is not None:
         extra["discovery"] = disc.summary()
+    if workflow_policy is not None:
+        live_document = {**workflow_policy, "observations": workflow_observations}
+        try:
+            workflow_result = analyze_workflow_document(
+                live_document, allow_unlisted_observation_states=True)
+        except ValueError as exc:
+            # A mismatch here is an internal integration/configuration defect, not a target finding.
+            raise ConfigError(f"Live Workflow Intelligence analysis error: {exc}") from None
+        workflow_result["collection"] = {
+            "source": "stateful owner-side before/after reads",
+            "state_field": workflow_policy["state_field"],
+            "observations_collected": len(workflow_observations),
+        }
+        workflow_result["limitations"] = [
+            "Only the configured state field is evaluated; the workflow policy must describe the application's real rules.",
+            "Observations come from owner-side reads already performed by --stateful; Workflow Intelligence adds no requests.",
+            "Workflow role rules do not replace object ownership or resource-specific assignment checks.",
+            "Missing or unchanged state evidence remains inconclusive unless the owner-side state change is observed.",
+        ]
+        extra["workflow_intelligence"] = workflow_result
     return _conclude(args, identities, findings, trail, args.url, base, extra)
 
 

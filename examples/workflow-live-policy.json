@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "state_field": "status",
+  "states": ["pending", "approved", "cancelled"],
+  "transitions": [
+    {"operation": "approve", "from": "pending", "to": "approved", "roles": ["approver"]},
+    {"operation": "cancel", "from": "pending", "to": "cancelled", "roles": ["customer"]}
+  ]
+}

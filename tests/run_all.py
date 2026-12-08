@@ -27,12 +27,16 @@ GROUPS = (
     )),
     ("authorization", "Authorization policy, identity, discovery, resources and calibration", (
         "test_authorization_policy.py", "test_identity_independence.py", "test_identity_validation.py",
-        "test_discovery.py", "test_resource_graph.py", "test_calibration.py", "test_matrix.py",
+        "test_discovery.py", "test_resource_attribution.py", "test_resource_graph.py", "test_calibration.py",
+    )),
+    ("central", "Central cross-engine correlation, evidence and source provenance", (
+        "test_central_intelligence.py", "test_provenance_integrity_audit.py",
+        "test_central_provenance_integration.py", "test_central_integrity_receipt.py",
     )),
     ("response", "OpenAPI, request safety, actions, cleanup and response intelligence", (
         "test_openapi.py", "test_request_safety.py", "test_post_actions.py",
         "test_cleanup_safety.py", "test_response_intelligence.py", "test_response_limits.py",
-        "test_input_size_limits.py",
+        "test_input_size_limits.py", "test_binary_intelligence.py",
     )),
     ("outputs", "Scope, outputs and local demos", (
         "test_scope.py", "test_outputs.py", "test_demo.py",
@@ -48,10 +52,17 @@ GROUPS = (
     )),
     ("ci-performance", "CI quality gates, provider artifacts, compatibility and workload scaling controls", (
         "test_ci_cd_integration.py", "test_performance_scalability.py", "test_cli_performance.py",
-        "test_python_compatibility.py",
+        "test_python_compatibility.py", "test_compatibility_workflow.py", "test_run_all.py",
     )),
     ("security-hardening", "Credential redaction, bounded input, CI rendering, JWT and partial authorization review", (
-        "test_security_hardening.py",
+        "test_security_hardening.py", "test_repository_hygiene.py",
+    )),
+    ("websocket", "Offline WebSocket handshake and event-authorization analysis", (
+        "test_websocket_intelligence.py",
+    )),
+    ("workflow", "Field authorization, workflow transitions, and privacy-preserving state-diff integration", (
+        "test_field_authorization_intelligence.py", "test_workflow_intelligence.py",
+        "test_state_diff_engine.py", "test_intelligence_integration.py",
     )),
 )
 

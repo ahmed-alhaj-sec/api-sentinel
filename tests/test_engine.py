@@ -109,7 +109,12 @@ def test_identical_body_without_an_identifier_is_undetermined_not_confirmed():
     with Fixture(OrdersApp({"GET": "allow"}, view="no_id")) as fx:
         found, _ = s.run_authorization_matrix(fx.base + ORDERS, [alice(), bob()], "GET", OWN, 5)
     assert confirmed(found) == []
-    assert undetermined(found) and all(f.check == "authorization-undetermined" for f in undetermined(found))
+    results = undetermined(found)
+    assert results and all(f.check == "authorization-undetermined" for f in results)
+    # The requested path links the candidate representation to a configured resource, but the lack of an
+    # identifier/owner field prevents proving private ownership or excluding a public/shared record.
+    assert all(f.details["resource_attribution"]["status"] == "path_bound_exact_candidate" for f in results)
+    assert all(f.details["resource_attribution"]["ownership_established"] is False for f in results)
 
 
 def test_owner_record_contradicting_the_declared_owner_is_undetermined():
@@ -298,7 +303,7 @@ def _sample_findings():
          "response_bytes": 10}
     return [
         s.Finding("authorization-boundary", "critical", "high", 90, ["leak"], "verify", "http://x/orders/1001", "GET",
-                  details=d),
+                  status="confirmed", details=d),
         s.Finding("authorization-undetermined", "info", "low", 0, ["cannot decide"], "provide input",
                   "http://x/orders/2001", "GET", status="needs_input", details=d),
         s.Finding("authorization-incomplete", "info", "low", 0, ["no baseline"], "fix input", "http://x/orders/9",
